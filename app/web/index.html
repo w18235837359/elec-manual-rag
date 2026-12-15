@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ElecManual RAG · 企业内网电气设备说明书智能检索平台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261214j" />
+</head>
+<body>
+  <!-- Split Enterprise Login Overlay (HttpOnly Cookie Auth — Zero localStorage Tokens) -->
+  <div id="login-overlay" class="overlay">
+    <div class="login-shell">
+      <div class="login-hero">
+        <div>
+          <div class="hero-tag">⚡ AIR-GAPPED INTRANET · ZERO EGRESS</div>
+          <h1>企业级电气设备说明书<br />智能检索与排查平台</h1>
+          <p>面向变频器、PLC、断路器与伺服手册的高可信生产级 RAG 引擎，全链路本地运行。</p>
+          <div class="hero-features">
+            <div class="hero-feat">
+              <span class="hero-feat-icon">🛡️</span>
+              <div>
+                <b>三员分立 + 4 级密级权限真源</b>
+                <span>PostgreSQL 实时计算文档族权限白名单，L3/L4 字段级 AES-256-GCM 加密与防篡改审计链。</span>
+              </div>
+            </div>
+            <div class="hero-feat">
+              <span class="hero-feat-icon">⛔</span>
+              <div>
+                <b>双源安全警示代码级置顶（100% 保留）</b>
+                <span>局部警示与手册通用安全须知按操作意图自动关联，DANGER 级警示强制置顶永不折叠。</span>
+              </div>
+            </div>
+            <div class="hero-feat">
+              <span class="hero-feat-icon">🎯</span>
+              <div>
+                <b>电气混合检索 + 确定性参数校验</b>
+                <span>保护 E.OC1 / X1-3 / S7-1200 等编码精确召回，后置核验单位换算与页码引用防幻觉。</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="hero-footer">
+          <span>Qdrant 混合向量库</span>
+          <span>·</span>
+          <span>PostgreSQL 16 分区审计</span>
+          <span>·</span>
+          <span>SGLang / Ollama 本地推理</span>
+        </div>
+      </div>
+
+      <div class="login-form-pane">
+        <h2>内网统一身份认证</h2>
+        <p class="subtitle">凭证通过 HttpOnly Cookie 下发，支持防暴破锁定与秒级吊销</p>
+        <form id="login-form">
+          <label class="field-label">
+            工号 / 用户名
+            <input id="login-username" type="text" autocomplete="username" required placeholder="输入内网用户名" />
+          </label>
+          <label class="field-label">
+            登录密码
+            <input id="login-password" type="password" autocomplete="current-password" required placeholder="输入账号密码" />
+          </label>
+          <div id="login-error" class="error-box hidden"></div>
+          <button type="submit" class="btn-primary full">安全登录控制台</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Forced One-Time Password Change Modal -->
+  <div id="pw-change-overlay" class="overlay hidden">
+    <div class="modal-card">
+      <h2 style="margin:0 0 6px;">安全策略：请先修改一次性密码</h2>
+      <p class="subtitle">首次登录或密码重置后必须设置个人新密码，修改完成前禁止访问业务检索。</p>
+      <form id="pw-change-form">
+        <label class="field-label">当前一次性密码 <input id="old-pw" type="password" required /></label>
+        <label class="field-label">新密码（至少 8 位） <input id="new-pw" type="password" minlength="8" required /></label>
+        <div id="pw-change-error" class="error-box hidden"></div>
+        <button type="submit" class="btn-primary full">确认修改并进入系统</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Feedback Modal (adapts cleanly to 👍 Positive vs 👎 Correction) -->
+  <div id="feedback-overlay" class="overlay hidden">
+    <div class="modal-card">
+      <h3 id="fb-modal-title" style="margin:0 0 6px;">提交回答质量反馈</h3>
+      <p id="fb-modal-subtitle" class="subtitle">您的标注将直接沉淀至黄金评测集，持续提升检索与防幻觉准确率。</p>
+      <div id="fb-neg-disclaimer" class="safety-banner warning hidden" style="margin-bottom:12px;">
+        <div class="safety-banner-head"><span>⚠️ 安全与免责提示</span><span>请勿仅凭 AI 施工</span></div>
+        <div>若您怀疑本次回答参数、接线或步骤有误，请立即以原版设备手册为准，并联系设备技术负责人或文档管理员（doc_admin）人工复核。</div>
+      </div>
+      <form id="feedback-form">
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;" id="fb-tag-row"></div>
+        <label class="field-label"><span id="fb-comment-label">补充说明 / 正确页码</span>
+          <textarea id="fb-comment" rows="3" placeholder="可选：补充说明..."></textarea>
+        </label>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="fb-cancel" class="btn-ghost">取消</button>
+          <button type="submit" id="fb-submit-btn" class="btn-primary">提交反馈</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Thumbs-Down Safety Disclaimer & Escalation Modal -->
+  <div id="disclaimer-overlay" class="overlay hidden">
+    <div class="modal-card" style="width:500px;">
+      <div class="safety-banner danger" style="margin-bottom:14px;">
+        <div class="safety-banner-head"><span>⚠️ 工业电气安全免责声明</span><span>请立即联系相关人员复核</span></div>
+        <div style="line-height:1.65;">
+          本系统 AI 生成的回答<strong>仅供内网辅助检索参考</strong>，严禁作为高压带电作业、拆盖检修、端子接线或关键参数下发的唯一依据。<br/>
+          如您发现回答存在偏差、遗漏或存疑，请<strong>立即以原版设备说明书为准</strong>，并联系<strong>现场技术负责人、研发工程师或文档管理员（doc_admin）</strong>进行人工核实与手册修正。
+        </div>
+      </div>
+      <p id="disclaimer-fb-id" style="font-size:12.5px;color:var(--muted);margin:0 0 16px;"></p>
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" id="disclaimer-close" class="btn-primary">我已知晓，将联系相关人员核实</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Version History Modal -->
+  <div id="versions-overlay" class="overlay hidden">
+    <div class="modal-card" style="width:620px;">
+      <div class="card-header" style="margin-bottom:10px;">
+        <h3 id="versions-modal-title">文档族版本历史</h3>
+        <button id="versions-close" class="btn-ghost">关闭</button>
+      </div>
+      <div id="versions-modal-body" class="table-wrap"></div>
+    </div>
+  </div>
+
+  <!-- Edit User / Role Assignment Modal (super_admin Full CRUD & sec_admin Role Assignment) -->
+  <div id="edit-user-overlay" class="overlay hidden">
+    <div class="modal-card" style="width:520px;">
+      <h3 id="edit-user-modal-title" style="margin:0 0 4px;">编辑企业账号</h3>
+      <p class="subtitle" id="edit-user-username-label" style="margin-bottom:16px;"></p>
+      <form id="edit-user-form">
+        <input id="edit-user-id" type="hidden" />
+        <label class="field-label">角色
+          <select id="edit-user-role"></select>
+        </label>
+        <label class="field-label">所属部门（防呆下拉 · 来自已创建部门）
+          <select id="edit-user-department" required></select>
+        </label>
+        <div class="field-label">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span>受托管理部门（防呆多选 · 与已创建部门联动）</span>
+            <span style="display:inline-flex;gap:5px;">
+              <button type="button" class="btn-ghost" id="edit-managed-sync-btn" style="padding:2px 7px;font-size:11px;">含所属部门</button>
+              <button type="button" class="btn-ghost" id="edit-managed-all-btn" style="padding:2px 7px;font-size:11px;">全选</button>
+              <button type="button" class="btn-ghost" id="edit-managed-clear-btn" style="padding:2px 7px;font-size:11px;">清空</button>
+            </span>
+          </div>
+          <div id="edit-user-managed-picker" class="dept-picker"></div>
+        </div>
+        <label id="edit-user-pw-wrap" class="field-label">重置新密码（留空则保持原密码不变，≥4位）
+          <input id="edit-user-password" type="password" minlength="4" autocomplete="new-password" placeholder="留空表示不修改密码" />
+        </label>
+        <div id="edit-user-flags-wrap" style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 14px;">
+          <label class="checkbox-inline">
+            <input id="edit-user-active" type="checkbox" />
+            <span>账号处于启用状态</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="edit-user-must-change" type="checkbox" />
+            <span>下次登录强制修改密码</span>
+          </label>
+        </div>
+        <div id="edit-user-error" class="error-box hidden"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="edit-user-cancel" class="btn-ghost">取消</button>
+          <button type="submit" class="btn-primary">保存修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Workspace Shell -->
+  <div id="app-shell" class="shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark">
+          <span class="brand-icon">⚡</span>
+          <span>ElecManual RAG</span>
+        </div>
+        <nav class="tabs" id="main-tabs">
+          <button class="tab active" data-tab="chat" id="tab-btn-chat">智能排查</button>
+          <button class="tab" data-tab="docs" id="tab-btn-docs">手册库</button>
+          <button class="tab" data-tab="models" id="tab-btn-models">型号词典</button>
+          <button class="tab" data-tab="traces" id="tab-btn-traces">Trace 透视</button>
+          <button class="tab hidden" data-tab="users" id="tab-btn-users">三员治理</button>
+          <button class="tab hidden" data-tab="audit" id="tab-btn-audit">防篡改审计</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="status-pill"><span class="dot-live"></span><span id="health-label">内网就绪</span></div>
+        <button id="theme-toggle" class="icon-btn" title="切换深色 / 浅色主题">🌓</button>
+        <div class="user-chip">
+          <span class="avatar" id="user-avatar">U</span>
+          <span id="user-name-text"></span>
+          <span class="badge badge-role" id="user-role-badge"></span>
+        </div>
+        <button id="logout-btn" class="btn-ghost">登出</button>
+      </div>
+    </header>
+
+    <!-- Tab 1: Electrical Q&A + Evidence/Trace Drawer -->
+    <main id="tab-chat" class="tab-panel active">
+      <div class="chat-layout">
+        <aside class="sidebar">
+          <button id="new-session-btn" class="btn-primary full">+ 新建故障排查会话</button>
+
+          <div class="side-block">
+            <div class="side-title">
+              <span>限定设备品牌</span>
+              <button id="clear-models-btn" class="btn-ghost" style="padding:2px 6px;font-size:11px;">重置</button>
+            </div>
+            <input id="series-search-input" type="search" placeholder="筛选品牌..." style="padding:6px 9px;font-size:12px;" />
+            <div id="model-pills" class="model-pills-wrap series-scroll"></div>
+            <div style="font-size:11.5px;color:var(--muted);">侧边按品牌大类筛选，具体型号在提问中直接写出自动精准锁定</div>
+          </div>
+
+          <div class="side-block">
+            <div class="side-title"><span>参数后置校验模式</span></div>
+            <div class="mode-toggle" id="verify-mode-toggle">
+              <button type="button" class="mode-opt active" data-mode="standard">流式 + 告警标</button>
+              <button type="button" class="mode-opt" data-mode="strict">严格缓冲拦截</button>
+            </div>
+          </div>
+
+          <div class="side-block" style="flex:1;min-height:0;">
+            <div class="side-title"><span>近期会话（按用户隔离）</span></div>
+            <div id="session-list" class="session-list"></div>
+          </div>
+        </aside>
+
+        <section class="chat-main">
+          <div id="message-list" class="message-list"></div>
+          <div class="composer-wrap">
+            <form id="chat-form" class="composer">
+              <textarea id="chat-input" rows="1" placeholder="输入型号、故障码（如 E.OC1）、端子接线或参数查询..."></textarea>
+              <button type="submit" id="send-btn" class="btn-primary">发送 ↵</button>
+            </form>
+            <div class="composer-hint">
+              <span>Enter 发送 · Shift+Enter 换行 · 所有电气操作请以置顶安全警示与原版手册页码为准</span>
+              <span id="active-models-hint">范围：自动识别型号</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="inspector">
+          <div class="inspector-tabs">
+            <button class="insp-tab active" data-insp="citations">原文切片溯源</button>
+            <button class="insp-tab" data-insp="trace">Trace 耗时透视</button>
+          </div>
+          <div id="inspector-citations" class="inspector-body">
+            <div style="color:var(--muted);font-size:12.5px;text-align:center;margin-top:40px;">
+              发起提问后，此处将展示带相关性进度条、章节路径与精确页码的原版手册切片。
+            </div>
+          </div>
+          <div id="inspector-trace" class="inspector-body hidden">
+            <div style="color:var(--muted);font-size:12.5px;text-align:center;margin-top:40px;">
+              点击任意回复底部的「透视 Trace」，查看改写结果、Rerank 精排分与 TTFT / 总耗时明细。
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Tab 2: Document Library & Drag-Drop Async Upload -->
+    <main id="tab-docs" class="tab-panel">
+      <div class="panel-container">
+        <div class="kpi-row" id="docs-kpi-row"></div>
+
+        <div id="upload-card" class="card hidden">
+          <div class="card-header">
+            <h3>📤 上传电气设备说明书 PDF（50 页分批沙箱异步入库）</h3>
+            <span class="badge badge-ok">零 AGPL · MIT 解析链</span>
+          </div>
+          <form id="upload-form">
+            <div id="pdf-dropzone" class="dropzone">
+              <div style="font-size:22px;">📄</div>
+              <div style="font-size:13px;color:var(--text-secondary);">点击选择或将 PDF 电气说明书拖拽至此（单文件 ≤ 100 MB）</div>
+              <div id="dropzone-filename" class="dropzone-name"></div>
+              <input id="pdf-file-input" name="file" type="file" accept=".pdf" class="hidden" required />
+            </div>
+            <div class="grid-form">
+              <label>文档族 ID（同设备多版本共享）<input name="doc_family_id" required placeholder="例如 inovance_md500" /></label>
+              <label>设备品牌 <input name="brand" required placeholder="例如 汇川 / ABB / 西门子" /></label>
+              <label>手册版本号 <input name="doc_version" value="v1.0" required /></label>
+              <label>适用型号（逗号分隔）<input name="device_models" placeholder="MD500, MD500E" /></label>
+              <label>文档族密级
+                <select name="sensitivity">
+                  <option value="L1_PUBLIC">L1_PUBLIC（公开标准手册）</option>
+                  <option value="L2_INTERNAL">L2_INTERNAL（内部维修资料）</option>
+                  <option value="L3_CONFIDENTIAL">L3_CONFIDENTIAL（机密参数表）</option>
+                </select>
+              </label>
+              <label>切分策略
+                <select name="chunking_strategy">
+                  <option value="structural">structural（结构保护+复写表头，默认）</option>
+                  <option value="semantic_dynamic">semantic_dynamic（结构+动态语义断点）</option>
+                  <option value="fixed_baseline">fixed_baseline（对照组，进 Baseline 库）</option>
+                </select>
+              </label>
+              <div class="form-span-full">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;color:var(--text-secondary);font-weight:500;">
+                  <span>受控部门（L3 机密手册必选 · 与已创建部门防呆联动，禁止手填防写错）</span>
+                  <button type="button" class="btn-ghost" id="upload-depts-clear-btn" style="padding:2px 7px;font-size:11px;">清空已选</button>
+                </div>
+                <div id="upload-allowed-depts-picker" class="dept-picker"></div>
+                <input type="hidden" name="allowed_departments" id="upload-allowed-depts-hidden" value="" />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary">提交异步入库</button>
+                <div style="flex:1;">
+                  <div id="upload-status" style="font-size:12.5px;color:var(--text-secondary);"></div>
+                  <div id="upload-progress-wrap" class="progress-track hidden">
+                    <div id="upload-progress-fill" class="progress-fill"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>📚 权限内生效电气说明书台账</h3>
+            <button id="refresh-docs-btn" class="btn-ghost">↻ 刷新列表</button>
+          </div>
+          <div id="docs-table-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab 3: Device Model Dictionary -->
+    <main id="tab-models" class="tab-panel">
+      <div class="panel-container">
+        <div id="model-dict-form-card" class="card hidden">
+          <div class="card-header">
+            <h3>➕ 维护设备型号与故障码词典（驱动最长边界匹配防串台）</h3>
+          </div>
+          <form id="model-dict-form" class="grid-form">
+            <label>品牌 <input name="brand" required placeholder="汇川 / ABB / 西门子" /></label>
+            <label>标准型号 <input name="canonical_model" required placeholder="MD500E" /></label>
+            <label>型号别名（逗号分隔）<input name="aliases" placeholder="MD500E系列, MD500E-PRO" /></label>
+            <label>所属系列 <input name="series" placeholder="MD500" /></label>
+            <label>故障码正则（逗号分隔）<input name="fault_code_patterns" placeholder="E\.\w+, Err\d{2}" /></label>
+            <div class="form-actions">
+              <button type="submit" class="btn-primary">保存至词典</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>🏷️ 已注册工业电气设备型号词典</h3>
+            <button id="refresh-models-btn" class="btn-ghost">↻ 刷新</button>
+          </div>
+          <div id="models-table-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab 4: Traces & Quality Feedback -->
+    <main id="tab-traces" class="tab-panel">
+      <div class="panel-container">
+        <div class="card">
+          <div class="card-header">
+            <h3>🔍 PostgreSQL 分区全链路 Trace 审计</h3>
+            <button id="refresh-traces-btn" class="btn-ghost">↻ 刷新</button>
+          </div>
+          <div id="traces-table-wrap" class="table-wrap"></div>
+        </div>
+        <div id="feedback-card" class="card hidden">
+          <div class="card-header">
+            <h3>📝 问答质量反馈台账（仅管理员/审计角色可见 · 已持久化至 PostgreSQL）</h3>
+            <button id="refresh-feedback-btn" class="btn-ghost">↻ 刷新</button>
+          </div>
+          <div id="feedback-table-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab 5: User Management & Three-Officer Governance (super_admin / sys_admin / sec_admin / auditor) -->
+    <main id="tab-users" class="tab-panel">
+      <div class="panel-container">
+        <div id="dept-mgmt-card" class="card hidden">
+          <div class="card-header">
+            <h3>🏢 企业部门字典（创建部门 · 所属部门 / 受托部门 / 手册受控部门全站防呆联动）</h3>
+            <span class="badge badge-ok">防手误 · 统一选项源</span>
+          </div>
+          <form id="create-dept-form" class="grid-form" style="margin-bottom:14px;">
+            <label>部门编码（小写英文+下划线）<input name="dept_code" required pattern="[a-z][a-z0-9_]{1,31}" placeholder="例如 servo_rd" /></label>
+            <label>部门名称 <input name="dept_name" required maxlength="64" placeholder="例如 伺服研发部" /></label>
+            <label>职责说明（可选）<input name="description" maxlength="200" placeholder="例如 伺服驱动器手册维护与研发" /></label>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn-primary">创建部门</button>
+            </div>
+          </form>
+          <div id="dept-chips-wrap" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+        </div>
+
+        <div id="create-user-card" class="card hidden">
+          <div class="card-header">
+            <h3 id="create-user-title">👤 新建基础业务账号（仅 sys_admin · 高密级角色须由 sec_admin 分配）</h3>
+          </div>
+          <form id="create-user-form" class="grid-form">
+            <label>用户名 <input name="username" required minlength="2" maxlength="64" placeholder="eng_zhang" /></label>
+            <label><span id="create-user-pw-label">初始一次性密码（≥8位）</span><input id="create-user-password" name="password" type="password" minlength="8" autocomplete="new-password" required /></label>
+            <label>角色
+              <select id="create-user-role" name="role">
+                <option value="field_engineer">field_engineer（现场运维）</option>
+                <option value="guest_viewer">guest_viewer（访客）</option>
+              </select>
+            </label>
+            <label>所属部门（防呆下拉）
+              <select id="create-user-department" name="department" required></select>
+            </label>
+            <div id="create-user-must-change-wrap" class="hidden" style="display:flex;align-items:flex-end;padding-bottom:8px;">
+              <label class="checkbox-inline">
+                <input name="must_change_password" type="checkbox" />
+                <span>首次登录强制改密</span>
+              </label>
+            </div>
+            <div id="create-user-managed-wrap" class="form-span-full hidden">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;color:var(--text-secondary);font-weight:500;">
+                <span>受托部门（防呆多选 · 与上方已创建部门自动联动，doc_admin / super_admin 可选）</span>
+                <span style="display:inline-flex;gap:5px;">
+                  <button type="button" class="btn-ghost" id="create-managed-sync-btn" style="padding:2px 7px;font-size:11px;">含所属部门</button>
+                  <button type="button" class="btn-ghost" id="create-managed-all-btn" style="padding:2px 7px;font-size:11px;">全选</button>
+                  <button type="button" class="btn-ghost" id="create-managed-clear-btn" style="padding:2px 7px;font-size:11px;">清空</button>
+                </span>
+              </div>
+              <div id="create-user-managed-picker" class="dept-picker"></div>
+            </div>
+            <div class="form-actions"><button id="create-user-submit-btn" type="submit" class="btn-primary">创建账号（首登强改密）</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>🛡️ 企业账号与权限台账</h3>
+            <div class="header-tools">
+              <input id="users-search-input" type="search" placeholder="搜索用户名 / 部门 / 角色..." style="width:230px;padding:6px 10px;font-size:12.5px;" />
+              <button id="refresh-users-btn" class="btn-ghost">↻ 刷新</button>
+            </div>
+          </div>
+          <div id="users-table-wrap" class="table-wrap"></div>
+        </div>
+
+        <div id="approvals-card" class="card hidden">
+          <div class="card-header">
+            <h3>🔐 三员双人审批与高密文档族授权中心</h3>
+            <button id="refresh-approvals-btn" class="btn-ghost">↻ 刷新审批队列</button>
+          </div>
+
+          <div id="grant-create-section" class="hidden" style="margin-bottom:18px;padding-bottom:16px;border-bottom:1px solid var(--border);">
+            <div style="font-size:13px;font-weight:600;margin-bottom:10px;">➕ 发起文档族访问授权（sec_admin 专用 · L4 绝密级自动进入双人会签）</div>
+            <form id="grant-create-form" class="grid-form">
+              <label>被授权账号（防呆下拉）
+                <select id="grant-target-user" name="target_user_id" required></select>
+              </label>
+              <label>目标文档族（防呆下拉）
+                <select id="grant-doc-family" name="doc_family_id" required></select>
+              </label>
+              <label>有效期（天）
+                <input name="expires_days" type="number" min="1" max="365" value="90" required />
+              </label>
+              <label>审批事由
+                <input name="reason" required minlength="2" maxlength="300" placeholder="例如：专项调试需临时查阅 L3/L4 手册" />
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn-primary">提交授权 / 发起双人会签</button>
+              </div>
+            </form>
+          </div>
+
+          <div style="margin-bottom:18px;">
+            <div style="font-size:13px;font-weight:600;margin-bottom:8px;">🔑 高密账号密码重置双人复核队列（sys_admin 申请 → sec_admin 复核）</div>
+            <div id="reset-approvals-wrap" class="table-wrap"></div>
+          </div>
+
+          <div id="grant-requests-section" style="margin-bottom:18px;">
+            <div style="font-size:13px;font-weight:600;margin-bottom:8px;">✍️ 高密 / L4 文档族授权双人会签队列</div>
+            <div id="grant-requests-wrap" class="table-wrap"></div>
+          </div>
+
+          <div id="active-grants-section">
+            <div style="font-size:13px;font-weight:600;margin-bottom:8px;">✅ 当前生效文档族特许授权台账（随文档族版本演进/回滚持久生效）</div>
+            <div id="active-grants-wrap" class="table-wrap"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Tab 6: Tamper-Evident Audit Logs (Auditor Only) -->
+    <main id="tab-audit" class="tab-panel">
+      <div class="panel-container">
+        <div class="card">
+          <div class="card-header">
+            <h3>🔒 不可篡改管理员审计日志（只追加 · SHA-256 串行哈希链 · ≥180天留存）</h3>
+            <button id="refresh-audit-btn" class="btn-ghost">↻ 刷新</button>
+          </div>
+          <div id="audit-table-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/static/app.js?v=20261215c"></script>
+</body>
+</html>

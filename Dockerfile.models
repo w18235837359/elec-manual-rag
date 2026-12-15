@@ -1,0 +1,33 @@
+# Standalone model-service image hosting local Embedding & Cross-Encoder Reranker
+# Installs CPU-only PyTorch (~180MB) by default; for GPU production pass:
+#   --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
+FROM python:3.11-slim
+
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/models/hf_cache
+
+RUN groupadd -g 10002 modelgroup && \
+    useradd -u 10002 -g modelgroup -m -s /usr/sbin/nologin modeluser
+
+WORKDIR /opt/model-service
+
+# Install heavy dependencies BEFORE copying source code so code edits NEVER bust the torch layer cache!
+RUN pip install --upgrade pip -i "${PIP_INDEX_URL}" && \
+    pip install torch --index-url "${TORCH_INDEX_URL}" && \
+    pip install -i "${PIP_INDEX_URL}" fastapi "uvicorn[standard]" pydantic sentence-transformers transformers
+
+COPY model_service ./model_service
+
+RUN mkdir -p /models/hf_cache && \
+    chown -R modeluser:modelgroup /opt/model-service /models
+
+USER 10002:10002
+
+EXPOSE 8100
+
+CMD ["uvicorn", "model_service.main:app", "--host", "0.0.0.0", "--port", "8100", "--workers", "1"]

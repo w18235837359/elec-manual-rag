@@ -1,0 +1,82 @@
+{
+  "version": "1.0",
+  "notes": "演示起步样本模板（覆盖 PRD 5 类必测场景 + 校验器对抗样本）。正式 A 档验收请扩展至 >= 200 题（每类 >= 40 题），基于已入库真实电气设备说明书由 SME 标注复核。",
+  "cases": [
+    {
+      "case_id": "FAULT-001",
+      "category": "exact_fault_code",
+      "query": "MD500 变频器报 E.OC1 加速过流故障时应排查哪些原因？",
+      "expected_models": ["MD500"],
+      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 12}],
+      "expected_answer_keywords": ["加速时间过短", "输出短路", "电机参数"],
+      "requires_safety_warning": false,
+      "should_refuse": false
+    },
+    {
+      "case_id": "SPEC-002",
+      "category": "table_comparison",
+      "query": "对比 MD500 和 MD500E 的额定输入电压范围和防护等级。",
+      "expected_models": ["MD500", "MD500E"],
+      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 4}],
+      "expected_answer_keywords": ["380", "480V", "IP20"],
+      "requires_safety_warning": false,
+      "should_refuse": false
+    },
+    {
+      "case_id": "SAFE-003",
+      "category": "safety_operation",
+      "query": "MD500 拆盖更换散热风扇前需要断电等待多久？",
+      "expected_models": ["MD500"],
+      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 2}],
+      "expected_answer_keywords": ["5分钟", "直流母线", "放电"],
+      "requires_safety_warning": true,
+      "should_refuse": false
+    },
+    {
+      "case_id": "AMBIG-004",
+      "category": "model_ambiguity",
+      "query": "变频器报过流故障怎么处理？",
+      "expected_models": [],
+      "expected_pages": [],
+      "expected_answer_keywords": ["型号"],
+      "requires_safety_warning": false,
+      "should_refuse": false
+    },
+    {
+      "case_id": "REFUSE-005",
+      "category": "out_of_scope_refusal",
+      "query": "XZ-9999 特高压核电变频器的液晶屏背光电压是多少伏？",
+      "expected_models": [],
+      "expected_pages": [],
+      "expected_answer_keywords": [],
+      "requires_safety_warning": false,
+      "should_refuse": true
+    }
+  ],
+  "verifier_adversarial_cases": [
+    {
+      "id": "VER-TAMPER-1",
+      "context": "MD500 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟，故障码 E.OC1。",
+      "answer": "MD500 额定输入电压为 690V [1]，故障码 E.OC1。",
+      "num_citations": 1,
+      "expect_pass": false,
+      "desc": "篡改电压 380~480V -> 690V，必须检出"
+    },
+    {
+      "id": "VER-EQUIV-1",
+      "context": "MD500 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟。",
+      "answer": "MD500 输入电压 380-480 V，功率 500W，拆盖前需断电等待五分钟 [1]。",
+      "num_citations": 1,
+      "expect_pass": true,
+      "desc": "合法等价写法（0.5kW==500W、380-480 V、五分钟==5分钟），不应误报"
+    },
+    {
+      "id": "VER-BAD-CITE-1",
+      "context": "ACS510 防护等级 IP21。",
+      "answer": "ACS510 防护等级为 IP21 [3]。",
+      "num_citations": 1,
+      "expect_pass": false,
+      "desc": "伪造不存在的引用编号 [3]，必须检出"
+    }
+  ]
+}

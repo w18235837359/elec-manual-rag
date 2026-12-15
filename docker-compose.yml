@@ -1,0 +1,186 @@
+# ==============================================================================
+# Production Dual-Network Docker Compose Topology (TDD v2.2 / v2.3 Frozen)
+#   - frontend_net (bridge): ONLY rag-app and metrics-proxy
+#   - backend_net (internal: true): postgres, qdrant, model-service, rag-worker, sglang
+#   - Database & Qdrant ports are NEVER exposed to LAN!
+#   - In production, pin external images by immutable @sha256 digest after offline export.
+# ==============================================================================
+
+networks:
+  frontend_net:
+    driver: bridge
+  backend_net:
+    driver: bridge
+    internal: true  # Kernel-level no public internet route for all pure-backend containers
+
+volumes:
+  pg_data:
+  qdrant_data:
+  uploads_data:
+  hf_models_cache:
+
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    networks:
+      - backend_net
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-elec_rag}
+      POSTGRES_USER: ${POSTGRES_OWNER_USER:-schema_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_OWNER_PASSWORD:-CHANGE_ME_STRONG_OWNER_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./app/storage/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./app/storage/init_roles.sql:/docker-entrypoint-initdb.d/02_init_roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_OWNER_USER:-schema_owner} -d ${POSTGRES_DB:-elec_rag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    restart: unless-stopped
+    networks:
+      - backend_net
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-CHANGE_ME_STRONG_QDRANT_API_KEY}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  model-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.models
+    restart: unless-stopped
+    networks:
+      - backend_net
+    environment:
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-1}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-intfloat/multilingual-e5-small}
+      EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
+      ENABLE_RERANK: ${ENABLE_RERANK:-true}
+      RERANKER_MODEL_NAME: ${RERANKER_MODEL_NAME:-BAAI/bge-reranker-base}
+      RERANKER_DEVICE: ${RERANKER_DEVICE:-cpu}
+    volumes:
+      - hf_models_cache:/models/hf_cache
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # Optional GPU SGLang server (--profile sglang).
+  # RadixAttention is enabled by default in SGLang (no --enable-radix-attention flag).
+  # Starts strictly AFTER model-service is healthy to prevent VRAM allocation race on single-GPU servers.
+  sglang:
+    profiles: ["sglang"]
+    image: lmsysorg/sglang:v0.4.6-cu124
+    restart: unless-stopped
+    networks:
+      - backend_net
+    depends_on:
+      model-service:
+        condition: service_healthy
+    environment:
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-1}
+      CUDA_VISIBLE_DEVICES: ${SGLANG_CUDA_VISIBLE_DEVICES:-0}
+    volumes:
+      - hf_models_cache:/root/.cache/huggingface
+    command: >
+      python3 -m sglang.launch_server
+      --model-path ${SGLANG_MODEL_PATH:-Qwen/Qwen3-4B-AWQ}
+      --host 0.0.0.0
+      --port 30000
+      --mem-fraction-static ${SGLANG_MEM_FRACTION:-0.70}
+      --context-length ${LLM_CONTEXT_LENGTH:-4096}
+      --max-running-requests ${MAX_CONCURRENT_LLM_REQUESTS:-6}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Sandboxed untrusted-PDF ingestion worker: non-root, read-only rootfs, bounded tmpfs & CPU/mem caps
+  rag-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid
+    mem_limit: 4g
+    cpus: 2.0
+    env_file:
+      - .env
+    networks:
+      - backend_net
+    volumes:
+      - uploads_data:/data/uploads
+      - ${STAGING_HOST_DIR:-./data/staging}:/mnt/manuals_staging:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      model-service:
+        condition: service_healthy
+
+  # Stateless multi-worker API & Web UI gateway (binds 127.0.0.1:8000 in prod behind Nginx TLS)
+  rag-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    networks:
+      - frontend_net
+      - backend_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    volumes:
+      - uploads_data:/data/uploads
+      - ${STAGING_HOST_DIR:-./data/staging}:/mnt/manuals_staging:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      model-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  # Read-only bridge exposing ONLY internal 9090/metrics to company Prometheus subnet (with Bearer auth)
+  metrics-proxy:
+    image: nginx:1.27.3-alpine
+    restart: unless-stopped
+    networks:
+      - frontend_net
+      - backend_net
+    ports:
+      - "127.0.0.1:${METRICS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/metrics-proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - rag-app

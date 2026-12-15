@@ -1,0 +1,53 @@
+# ==============================================================================
+# ElecManual RAG — Git Ignore Rules (Security & Clean Repo)
+# ==============================================================================
+
+# 1. Secrets & Local Runtime Config (NEVER commit real credentials or keys!)
+.env
+.env.*
+!.env.example
+
+# 2. Local Manuals, Uploads, Backups & Model Weights
+data/staging/*
+!data/staging/.gitkeep
+*.pdf
+*.PDF
+backups/
+offline_bundle/
+*.tar
+*.tar.gz
+*.zip
+*.age
+*.gpg
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# 3. Python Cache, Virtual Environments & Build Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 4. IDE, OS & Temporary Logs
+.idea/
+.vscode/
+*.swp
+*.swo
+*.log
+.DS_Store
+Thumbs.db

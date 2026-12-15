@@ -1,0 +1,115 @@
+"""FastAPI main application entrypoint: single-port API v1 + static Web UI + lifecycle wiring."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api import routes_admin, routes_auth, routes_chat, routes_docs, routes_users
+from app.core.auth import AuthError, JWTManager, LoginRateLimiter
+from app.core.config import get_settings
+from app.core.metrics import SECURITY_BLOCKS_TOTAL, configure_logging
+from app.core.security import FieldCipher, OutboundGuard, OutboundSecurityError
+from app.generation.llm_client import LocalLLMClient
+from app.generation.orchestrator import RagOrchestrator
+from app.retrieval.hybrid_retriever import HybridRetriever
+from app.retrieval.model_client import ModelServiceClient
+from app.storage.postgres import PostgresRepository
+from app.storage.qdrant_store import QdrantHybridStore
+
+logger = logging.getLogger(__name__)
+WEB_DIR = Path(__file__).parent / "web"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    configure_logging()
+
+    guard = OutboundGuard.from_settings(settings)
+    cipher = FieldCipher.from_settings(settings)
+    pg = PostgresRepository(settings, cipher)
+    qdrant = QdrantHybridStore(settings, guard)
+    model_client = ModelServiceClient(settings, guard)
+    llm = LocalLLMClient(settings, guard)
+
+    await pg.open()
+    try:
+        await pg.bootstrap_schema_and_partitions()
+    except Exception as exc:
+        logger.warning("Schema owner bootstrap skipped or deferred (expected if app_rw only): %s", exc)
+
+    await qdrant.open()
+    await qdrant.ensure_collection_and_alias(settings.qdrant_prod_alias)
+    await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias)
+
+    retriever = HybridRetriever(settings, pg, qdrant, model_client)
+    orchestrator = RagOrchestrator(settings, pg, retriever, llm, cipher)
+
+    app.state.settings = settings
+    app.state.guard = guard
+    app.state.cipher = cipher
+    app.state.jwt_manager = JWTManager.from_settings(settings)
+    app.state.login_limiter = LoginRateLimiter()
+    app.state.pg = pg
+    app.state.qdrant = qdrant
+    app.state.model_client = model_client
+    app.state.llm = llm
+    app.state.retriever = retriever
+    app.state.orchestrator = orchestrator
+
+    logger.info("Elec-Manual RAG API started (profile=%s)", settings.hardware_profile)
+    yield
+
+    await llm.close()
+    await model_client.close()
+    await qdrant.close()
+    await pg.close()
+
+
+app = FastAPI(
+    title="企业内网电气设备说明书 RAG 系统",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(AuthError)
+async def auth_error_handler(_: Request, exc: AuthError):
+    if exc.status_code == 403:
+        SECURITY_BLOCKS_TOTAL.labels(reason=exc.code).inc()
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(OutboundSecurityError)
+async def outbound_error_handler(_: Request, exc: OutboundSecurityError):
+    SECURITY_BLOCKS_TOTAL.labels(reason="OUTBOUND_BLOCKED").inc()
+    return JSONResponse(
+        status_code=403,
+        content={"error": {"code": "OUTBOUND_BLOCKED", "message": str(exc)}},
+    )
+
+
+# Mount unified /api/v1 routers
+API_PREFIX = "/api/v1"
+app.include_router(routes_auth.router, prefix=API_PREFIX)
+app.include_router(routes_users.router, prefix=API_PREFIX)
+app.include_router(routes_docs.router, prefix=API_PREFIX)
+app.include_router(routes_chat.router, prefix=API_PREFIX)
+app.include_router(routes_admin.router, prefix=API_PREFIX)
+
+# Serve zero-build modern Web UI on the same port 8000
+if WEB_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def serve_index():
+        return FileResponse(str(WEB_DIR / "index.html"))

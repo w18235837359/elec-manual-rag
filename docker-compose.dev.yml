@@ -1,0 +1,38 @@
+# ==============================================================================
+# Development / Single-Machine RTX 3060 6GB Demo Override
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+#   - Exposes rag-app on 0.0.0.0:8000 for LAN demo convenience
+#   - Exposes Qdrant Dashboard STRICTLY on 127.0.0.1:6333 (never 0.0.0.0!)
+# ==============================================================================
+
+services:
+  rag-app:
+    volumes:
+      - ./app:/opt/elec-manual-rag/app:ro
+    environment:
+      HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      COOKIE_SECURE: "false"
+
+  rag-worker:
+    volumes:
+      - ./app:/opt/elec-manual-rag/app:ro
+
+  model-service:
+    volumes:
+      - ./model_service:/opt/model-service/model_service:ro
+    networks:
+      - backend_net
+      - frontend_net
+    environment:
+      HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      HF_HUB_DISABLE_XET: "1"
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+    healthcheck:
+      start_period: 300s
+      retries: 60
+
+  qdrant:
+    ports:
+      - "127.0.0.1:6333:6333"
