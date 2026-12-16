@@ -82,16 +82,18 @@ class PostgresRepository:
 
         schema_path = pathlib.Path(__file__).with_name("schema.sql")
         schema_sql = schema_path.read_text(encoding="utf-8")
-        v2_mig_path = pathlib.Path(__file__).parent / "migrations" / "v2_0_schema.sql"
-        v2_mig_sql = v2_mig_path.read_text(encoding="utf-8") if v2_mig_path.is_file() else ""
+        mig_dir = pathlib.Path(__file__).parent / "migrations"
+        migration_files = sorted(mig_dir.glob("*.sql")) if mig_dir.is_dir() else []
 
         async with await psycopg.AsyncConnection.connect(
             self.settings.postgres_owner_dsn, autocommit=True
         ) as conn:
             async with conn.cursor() as cur:
                 await cur.execute(schema_sql)
-                if v2_mig_sql:
-                    await cur.execute(v2_mig_sql)
+                for mig_file in migration_files:
+                    mig_sql = mig_file.read_text(encoding="utf-8").strip()
+                    if mig_sql:
+                        await cur.execute(mig_sql)
                 if self.settings.app_env.lower() == "production":
                     await cur.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
                     await cur.execute(
@@ -1649,3 +1651,65 @@ class PostgresRepository:
                 )
                 row = await cur.fetchone()
                 return dict(row) if row else None
+
+
+    # ==================== V2.2 Resumable Diagram Captions (PG persistence) ====================
+
+    async def list_existing_diagram_caption_keys(self, doc_id: str) -> Set[Tuple[int, int]]:
+        """Return already-captioned `(pdf_page_index, diagram_index)` pairs for resumable VLM batching."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT pdf_page_index, diagram_index
+                    FROM diagram_captions
+                    WHERE doc_id = %s AND status IN ('ready', 'indexed')
+                    """,
+                    (doc_id,),
+                )
+                return {(int(r["pdf_page_index"]), int(r["diagram_index"])) for r in await cur.fetchall()}
+
+    async def upsert_diagram_caption(
+        self,
+        doc_id: str,
+        pdf_page_index: int,
+        diagram_index: int,
+        bbox: Sequence[float],
+        caption_text: str,
+        vlm_model: str,
+        status: str = "ready",
+    ) -> str:
+        """Persist or update a single diagram caption immediately so 6 GB cold-load runs survive interrupts."""
+        assert self.pool is not None
+        from psycopg.types.json import Jsonb
+
+        caption_id = f"cap_{doc_id}_{pdf_page_index}_{diagram_index}"
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO diagram_captions (
+                        caption_id, doc_id, pdf_page_index, diagram_index,
+                        bbox_json, caption_text, vlm_model, status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (doc_id, pdf_page_index, diagram_index) DO UPDATE SET
+                        bbox_json = EXCLUDED.bbox_json,
+                        caption_text = EXCLUDED.caption_text,
+                        vlm_model = EXCLUDED.vlm_model,
+                        status = EXCLUDED.status,
+                        updated_at = NOW()
+                    """,
+                    (
+                        caption_id,
+                        doc_id,
+                        int(pdf_page_index),
+                        int(diagram_index),
+                        Jsonb([round(float(x), 2) for x in bbox]),
+                        caption_text,
+                        vlm_model,
+                        status,
+                    ),
+                )
+            await conn.commit()
+        return caption_id

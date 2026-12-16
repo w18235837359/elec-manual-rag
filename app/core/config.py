@@ -232,6 +232,20 @@ class Settings(BaseSettings):
     preview_lru_max_bytes: int = Field(default=268_435_456)  # 256 MB
     preview_lru_ttl_sec: int = Field(default=300)
 
+    # V2.2 Optional Offline OCR Fallback & Cold-Load VLM Diagram Captioning (default OFF = 0 VRAM)
+    enable_ocr_fallback: bool = Field(default=False)
+    ocr_min_native_chars: int = Field(default=30)
+    ocr_confidence_threshold: float = Field(default=0.80)
+    ocr_service_url: str = Field(default="")
+
+    enable_offline_vlm_caption: bool = Field(default=False)
+    vlm_provider: str = Field(default="ollama")  # ollama | lmstudio | openai_compat
+    vlm_base_url: str = Field(default="http://host.docker.internal:11434")
+    vlm_api_key: str = Field(default="local-no-key-required")
+    vlm_model_name: str = Field(default="qwen2.5vl:7b")
+    vlm_unload_after_batch: bool = Field(default=True)
+    vlm_request_timeout_sec: float = Field(default=90.0)
+
     @model_validator(mode="after")
     def validate_security_and_budgets(self) -> "Settings":
         # 1. Single fixed JWT algorithm HS256
@@ -274,6 +288,14 @@ class Settings(BaseSettings):
         # 5. Parent token upper bound matches PG CHECK <= 1200
         if self.max_parent_tokens > 1200:
             raise ValueError("MAX_PARENT_TOKENS must be <= 1200.")
+
+        # 6. License compliance guard: block Qwen2.5-VL-3B (non-commercial Qwen Research License)
+        vlm_lower = (self.vlm_model_name or "").lower().replace("_", "-")
+        if "qwen2.5-vl-3b" in vlm_lower or "qwen2.5vl:3b" in vlm_lower or "qwen2.5-vl:3b" in vlm_lower:
+            raise ValueError(
+                "VLM_MODEL_NAME prohibits Qwen2.5-VL-3B (Qwen Research License, non-commercial). "
+                "Use Apache-2.0 Qwen2.5-VL-7B (e.g. qwen2.5vl:7b) instead."
+            )
 
         return self
 

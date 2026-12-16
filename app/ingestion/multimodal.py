@@ -1,0 +1,377 @@
+"""V2.2 Pluggable Offline OCR Fallback & Cold-Load VLM Diagram Captioning Interfaces.
+
+Design invariants (PRD v2.2 / RTX 3060 6 GB VRAM safety):
+1. Native PDF extraction always runs first; OCR only triggers when native chars < threshold.
+2. OCR text with confidence < 0.80 is tagged `ocr_low_conf` (retrieval-only, NEVER enters generation/verifier).
+3. VLM captions are ALWAYS tagged `diagram_caption` (retrieval-only, NEVER enters parameter generation).
+4. Offline VLM uses `cold_load_session()` to guarantee `unload()` in `finally` (releases 6 GB VRAM).
+5. All HTTP endpoints are strictly validated by `OutboundGuard` (zero public egress).
+"""
+
+from __future__ import annotations
+
+import abc
+import asyncio
+import base64
+import hashlib
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, Iterable, List, Literal, Optional, Tuple
+
+from app.core.config import Settings
+from app.core.security import OutboundGuard
+
+logger = logging.getLogger(__name__)
+
+ChunkProvenanceType = Literal["text", "ocr_low_conf", "diagram_caption"]
+
+# OCR speed & stability defaults: 150 DPI (1/4 pixels of 300 DPI) + 15s per-page hard timeout
+OCR_RENDER_DPI = 150
+DEFAULT_OCR_PAGE_TIMEOUT_SEC = 15.0
+
+VLM_ELECTRICAL_CAPTION_PROMPT = (
+    "你是工业电气设备说明书图纸索引助手。请仅根据图片中肉眼明确可见的内容，"
+    "用简洁中文输出一段用于【检索定位】的图注（不超过 120 字）：\n"
+    "1) 说明这是什么类型的图（如主回路接线图、控制端子接线图、Profibus 通讯接线图、外形安装尺寸图）；\n"
+    "2) 列出图中清晰可见的模块名、端子排编号或接口名（如 DB9、X1、R/S/T、U/V/W、PE）；\n"
+    "3) 严禁猜测或编造图中看不清的电压、电流、扭矩或参数设定值。"
+)
+
+
+@dataclass(frozen=True)
+class OcrResult:
+    text: str
+    confidence: float
+    engine: str
+    chunk_type: ChunkProvenanceType
+
+
+@dataclass(frozen=True)
+class DiagramCaptionResult:
+    doc_id: str
+    pdf_page_index: int
+    diagram_index: int
+    caption_text: str
+    vlm_model: str
+    chunk_type: ChunkProvenanceType = "diagram_caption"
+    retrieval_only: bool = True
+
+
+def should_trigger_ocr(native_text: str, min_native_chars: int = 30) -> bool:
+    """Only fall back to OCR on scanned/image-only pages where native extraction yields < min_native_chars."""
+    compact = "".join((native_text or "").split())
+    return len(compact) < max(1, int(min_native_chars))
+
+
+def classify_ocr_chunk_type(
+    confidence: float,
+    threshold: float = 0.80,
+) -> ChunkProvenanceType:
+    """Low-confidence OCR chunks are isolated as `ocr_low_conf` (retrieval-only, never generation)."""
+    return "text" if float(confidence) >= float(threshold) else "ocr_low_conf"
+
+
+def partition_chunks_for_rag(
+    chunks: Iterable[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Enforce hard anti-hallucination boundary before LLM generation & numeric verification.
+
+    Returns:
+      - `generation_chunks`: safe `chunk_type == 'text'` chunks allowed into LLM prompt & verifier.
+      - `locate_only_chunks`: `diagram_caption` / `ocr_low_conf` chunks used ONLY to point UI to
+        original 300 DPI PDF pages/diagrams, NEVER fed into parameter generation.
+    """
+    generation_chunks: List[Dict[str, Any]] = []
+    locate_only_chunks: List[Dict[str, Any]] = []
+    for ch in chunks:
+        modality = str(ch.get("source_modality") or ch.get("chunk_type") or "native")
+        if modality in ("native", "text", "ocr_high_conf"):
+            generation_chunks.append(ch)
+        else:
+            tagged = dict(ch)
+            tagged["retrieval_only"] = True
+            locate_only_chunks.append(tagged)
+    return generation_chunks, locate_only_chunks
+
+
+# ==================== Layer 2: Pluggable CPU OCR Interface ====================
+
+
+class OcrProvider(abc.ABC):
+    """Abstract OCR provider (recommended CPU ONNX / PaddleOCR so 0 MB GPU VRAM is consumed)."""
+
+    @abc.abstractmethod
+    async def recognize_page(
+        self,
+        image_bytes: bytes,
+        confidence_threshold: float = 0.80,
+    ) -> OcrResult:
+        """Recognize text from a rendered scanned page image and classify its provenance."""
+
+
+class NoopOcrProvider(OcrProvider):
+    """Default safe placeholder when OCR fallback is disabled or no OCR engine is installed."""
+
+    async def recognize_page(
+        self,
+        image_bytes: bytes,
+        confidence_threshold: float = 0.80,
+    ) -> OcrResult:
+        _ = (image_bytes, confidence_threshold)
+        return OcrResult(text="", confidence=0.0, engine="noop", chunk_type="ocr_low_conf")
+
+
+class HttpOcrProvider(OcrProvider):
+    """Calls a private intranet OCR container (e.g. CPU RapidOCR/PaddleOCR) guarded by OutboundGuard."""
+
+    def __init__(
+        self,
+        base_url: str,
+        guard: OutboundGuard,
+        timeout_sec: float = DEFAULT_OCR_PAGE_TIMEOUT_SEC,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        guard.validate_url(self.base_url)
+        self.timeout_sec = timeout_sec
+
+    async def recognize_page(
+        self,
+        image_bytes: bytes,
+        confidence_threshold: float = 0.80,
+    ) -> OcrResult:
+        import httpx
+
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        async with httpx.AsyncClient(timeout=self.timeout_sec, trust_env=False) as client:
+            resp = await client.post(f"{self.base_url}/ocr", json={"image_base64": b64})
+            resp.raise_for_status()
+            data = resp.json()
+        text = str(data.get("text") or "").strip()
+        conf = float(data.get("confidence") or 0.0)
+        engine = str(data.get("engine") or "http_ocr")
+        return OcrResult(
+            text=text,
+            confidence=conf,
+            engine=engine,
+            chunk_type=classify_ocr_chunk_type(conf, threshold=confidence_threshold),
+        )
+
+
+def compute_page_image_sha256(image_bytes: bytes) -> str:
+    """Stable SHA-256 fingerprint for cross-version page OCR caching."""
+    return hashlib.sha256(image_bytes).hexdigest()
+
+
+async def recognize_page_with_timeout_and_cache(
+    provider: OcrProvider,
+    image_bytes: bytes,
+    cache: Optional[Dict[str, OcrResult]] = None,
+    confidence_threshold: float = 0.80,
+    timeout_sec: float = DEFAULT_OCR_PAGE_TIMEOUT_SEC,
+) -> OcrResult:
+    """Run per-page OCR with SHA-256 cross-version cache & hard timeout fallback (never stalls batch)."""
+    digest = compute_page_image_sha256(image_bytes)
+    if cache is not None and digest in cache:
+        return cache[digest]
+    try:
+        res = await asyncio.wait_for(
+            provider.recognize_page(image_bytes, confidence_threshold=confidence_threshold),
+            timeout=timeout_sec,
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("Single-page OCR timed out after %.1fs; falling back to diagram-only.", timeout_sec)
+        res = OcrResult(text="", confidence=0.0, engine="ocr_timeout_fallback", chunk_type="ocr_low_conf")
+    if cache is not None and res.engine != "ocr_timeout_fallback":
+        cache[digest] = res
+    return res
+
+
+# ==================== Layer 3: Pluggable Offline VLM + Cold-Load Lifecycle ====================
+
+
+class VlmCaptionProvider(abc.ABC):
+    """Abstract offline VLM diagram captioner with explicit 6 GB VRAM cold-load/unload hooks."""
+
+    model_name: str = "disabled"
+
+    async def ensure_loaded(self) -> None:
+        """Optional hook to warm up VLM or evict competing online LLM before offline batching."""
+
+    async def unload(self) -> None:
+        """Mandatory hook invoked in `finally` to release GPU VRAM after offline batching."""
+
+    @abc.abstractmethod
+    async def caption_diagram(
+        self,
+        image_bytes: bytes,
+        doc_id: str,
+        pdf_page_index: int,
+        diagram_index: int,
+        context_hint: str = "",
+    ) -> DiagramCaptionResult:
+        """Generate a retrieval-only diagram caption strictly tagged `diagram_caption`."""
+
+    @asynccontextmanager
+    async def cold_load_session(self) -> AsyncIterator["VlmCaptionProvider"]:
+        """Guarantees VRAM cleanup via `unload()` even when batch processing raises an exception."""
+        await self.ensure_loaded()
+        try:
+            yield self
+        finally:
+            try:
+                await self.unload()
+            except Exception as exc:  # pragma: no cover
+                logger.warning("Failed to unload VLM after cold-load session: %s", exc)
+
+
+class DisabledVlmProvider(VlmCaptionProvider):
+    """Default zero-VRAM placeholder when `ENABLE_OFFLINE_VLM_CAPTION=false`."""
+
+    model_name = "disabled"
+
+    async def caption_diagram(
+        self,
+        image_bytes: bytes,
+        doc_id: str,
+        pdf_page_index: int,
+        diagram_index: int,
+        context_hint: str = "",
+    ) -> DiagramCaptionResult:
+        _ = (image_bytes, context_hint)
+        raise RuntimeError(
+            "Offline VLM captioning is disabled (ENABLE_OFFLINE_VLM_CAPTION=false). "
+            "Configure a local Apache-2.0 VLM (e.g. qwen2.5vl:7b) before running batch captioning."
+        )
+
+
+class LocalVlmCaptionProvider(VlmCaptionProvider):
+    """Intranet-only VLM client supporting Ollama (with keep_alive=0 cold unload) & OpenAI-compat/LM Studio."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        guard: OutboundGuard,
+        evict_online_llm_first: bool = True,
+    ) -> None:
+        self.provider = settings.vlm_provider.lower().strip()
+        self.base_url = settings.vlm_base_url.rstrip("/")
+        guard.validate_url(self.base_url)
+        self.api_key = settings.vlm_api_key
+        self.model_name = settings.vlm_model_name
+        self.unload_after_batch = settings.vlm_unload_after_batch
+        self.timeout_sec = settings.vlm_request_timeout_sec
+        self.evict_online_llm_first = evict_online_llm_first
+        self.online_llm_model = settings.llm_model_name
+        self.online_llm_base = settings.llm_base_url.rstrip("/")
+        self._guard = guard
+
+    async def _ollama_set_keep_alive(self, base_url: str, model: str, keep_alive: Any) -> None:
+        import httpx
+
+        self._guard.validate_url(base_url)
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            resp = await client.post(
+                f"{base_url}/api/generate",
+                json={"model": model, "prompt": "", "keep_alive": keep_alive, "stream": False},
+            )
+            if resp.status_code >= 400:
+                logger.warning("Ollama keep_alive=%s for %s returned HTTP %s", keep_alive, model, resp.status_code)
+
+    async def ensure_loaded(self) -> None:
+        """On 6 GB VRAM (RTX 3060), evict competing online LLM before cold-loading VLM."""
+        if self.provider == "ollama" and self.evict_online_llm_first and self.online_llm_model:
+            try:
+                await self._ollama_set_keep_alive(self.online_llm_base, self.online_llm_model, 0)
+                logger.info("Evicted online LLM (%s) to free 6 GB VRAM before VLM cold-load.", self.online_llm_model)
+            except Exception as exc:
+                logger.warning("Skipping online LLM eviction (%s): %s", self.online_llm_model, exc)
+
+    async def unload(self) -> None:
+        """Explicitly release VLM from GPU VRAM when batch finishes (`keep_alive: 0` on Ollama)."""
+        if not self.unload_after_batch:
+            return
+        if self.provider == "ollama":
+            await self._ollama_set_keep_alive(self.base_url, self.model_name, 0)
+            logger.info("Unloaded VLM (%s) from VRAM via Ollama keep_alive=0.", self.model_name)
+
+    async def caption_diagram(
+        self,
+        image_bytes: bytes,
+        doc_id: str,
+        pdf_page_index: int,
+        diagram_index: int,
+        context_hint: str = "",
+    ) -> DiagramCaptionResult:
+        import httpx
+
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        user_prompt = VLM_ELECTRICAL_CAPTION_PROMPT
+        if context_hint:
+            user_prompt = f"{user_prompt}\n页面上下文参考：{context_hint[:200]}"
+
+        async with httpx.AsyncClient(timeout=self.timeout_sec, trust_env=False) as client:
+            if self.provider == "ollama":
+                resp = await client.post(
+                    f"{self.base_url}/api/chat",
+                    json={
+                        "model": self.model_name,
+                        "stream": False,
+                        "keep_alive": "2m",
+                        "options": {"temperature": 0.0, "num_predict": 220},
+                        "messages": [
+                            {"role": "user", "content": user_prompt, "images": [b64]},
+                        ],
+                    },
+                )
+                resp.raise_for_status()
+                raw_text = str(resp.json().get("message", {}).get("content") or "").strip()
+            else:
+                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+                resp = await client.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": self.model_name,
+                        "temperature": 0.0,
+                        "max_tokens": 220,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": user_prompt},
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:image/webp;base64,{b64}"},
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+                resp.raise_for_status()
+                choices = resp.json().get("choices") or []
+                raw_text = str(choices[0]["message"]["content"]).strip() if choices else ""
+
+        prefixed = f"[AI 生成图注·仅用于定位原图] {raw_text}" if raw_text else "[AI 生成图注·仅用于定位原图] 电气示意图"
+        return DiagramCaptionResult(
+            doc_id=doc_id,
+            pdf_page_index=pdf_page_index,
+            diagram_index=diagram_index,
+            caption_text=prefixed,
+            vlm_model=self.model_name,
+            chunk_type="diagram_caption",
+            retrieval_only=True,
+        )
+
+
+def build_ocr_provider(settings: Settings, guard: OutboundGuard) -> OcrProvider:
+    if not settings.enable_ocr_fallback or not settings.ocr_service_url.strip():
+        return NoopOcrProvider()
+    return HttpOcrProvider(settings.ocr_service_url.strip(), guard)
+
+
+def build_vlm_provider(settings: Settings, guard: OutboundGuard) -> VlmCaptionProvider:
+    if not settings.enable_offline_vlm_caption:
+        return DisabledVlmProvider()
+    return LocalVlmCaptionProvider(settings, guard)

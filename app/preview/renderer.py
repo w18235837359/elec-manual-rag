@@ -66,15 +66,19 @@ def detect_diagram_bboxes(
             header_cut = ph * 0.06
             footer_cut = ph * 0.94
 
-            # 1. Embedded raster images (ignore tiny icons / header logos)
+            # 1. Embedded raster images (ignore tiny icons, warning triangles & header logos)
             for im in page.images or []:
                 x0, top, x1, bottom = float(im["x0"]), float(im["top"]), float(im["x1"]), float(im["bottom"])
                 w, h = x1 - x0, bottom - top
-                if w < 36 or h < 36:
+                if w < 72 or h < 72:
                     continue
                 if bottom <= header_cut or top >= footer_cut:
                     continue
-                if (w * h) / page_area > 0.92:
+                area_ratio = (w * h) / page_area
+                if area_ratio < 0.022 or area_ratio > 0.92:
+                    continue
+                aspect = max(w / max(h, 1.0), h / max(w, 1.0))
+                if aspect > 6.5:
                     continue
                 raw_boxes.append((x0, top, x1, bottom))
 
@@ -94,11 +98,11 @@ def detect_diagram_bboxes(
                     continue
                 vec_boxes.append((x0, top, x1, bottom))
 
-            # Cluster nearby vector primitives into cohesive diagram regions
-            if len(vec_boxes) >= 6:
+            # Cluster nearby vector primitives; require >= 10 primitives so simple 4-line text boxes are ignored
+            if len(vec_boxes) >= 10:
                 vec_boxes.sort(key=lambda b: (b[1], b[0]))
-                clusters: List[List[float]] = []
-                margin = 22.0
+                clusters: List[List[float]] = []  # [x0, top, x1, bottom, count]
+                margin = 20.0
                 for bx0, btop, bx1, bbot in vec_boxes:
                     merged = False
                     for c in clusters:
@@ -107,13 +111,15 @@ def detect_diagram_bboxes(
                             c[1] = min(c[1], btop)
                             c[2] = max(c[2], bx1)
                             c[3] = max(c[3], bbot)
+                            c[4] += 1.0
                             merged = True
                             break
                     if not merged:
-                        clusters.append([bx0, btop, bx1, bbot])
+                        clusters.append([bx0, btop, bx1, bbot, 1.0])
                 for c in clusters:
-                    cw, ch = c[2] - c[0], c[3] - c[1]
-                    if cw >= 65 and ch >= 50 and (cw * ch) / page_area >= 0.025:
+                    cw, ch, cnt = c[2] - c[0], c[3] - c[1], int(c[4])
+                    aspect = max(cw / max(ch, 1.0), ch / max(cw, 1.0))
+                    if cnt >= 10 and cw >= 85 and ch >= 72 and aspect <= 6.5 and (cw * ch) / page_area >= 0.04:
                         raw_boxes.append((c[0], c[1], c[2], c[3]))
     except Exception:
         return []
