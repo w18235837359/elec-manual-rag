@@ -1,65 +1,96 @@
-# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag`)
+# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag` · v2.0.0)
 
-面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**全本地私有化、三员分立权限受控、安全警示代码级置顶、生成后确定性参数校验**的生产级 RAG 系统。
+面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**全本地私有化、三员分立权限受控、安全警示代码级置顶、沙箱原图双水印阅览、三层多模态识图兜底**的企业级 RAG 平台。
+
+---
 
 ## 核心架构特性
 
-1. **双网络隔离与安全闭环**
-   * `frontend_net` + `backend_net (internal: true)` 双网络部署，PostgreSQL 与 Qdrant 不对局域网暴露端口，Qdrant 强制 API Key。
-   * **三员分立（`sys_admin` / `sec_admin` / `auditor`）** + 4 级数据密级（`L1_PUBLIC` ~ `L4_RESTRICTED`）。
-   * **PG 唯一权限与生效态真源**：密级与受控部门统一挂在 `document_families` 文档族上（堵住回滚降密与发新版降密），每次检索由 PG 无缓存直查生成 `allowed_doc_ids` 白名单注入 Qdrant 过滤，Qdrant 仅存不可变 Payload。
-   * **防绕过机制**：`L4` 双人审批（`CHECK (granted_by <> user_id)`）、按 `doc_family_id` 授权（发新版不丢权限）、高密级密码重置二次复核 + 一次性口令强制首登改密、`messages` 与 `query_traces` 同步 AES-256-GCM 加密 `L3/L4` 载荷且读取历史实时重检权限。
-   * **不可篡改审计**：`admin_audit_logs` 采用非 Owner 业务账号禁止 `UPDATE/DELETE` + PG `advisory_xact_lock` 串行 SHA-256 哈希链 + 180 天合规留存与分区检查点。
-2. **电气领域专用入库与检索**
-   * 100% 商用宽松协议（MIT / Apache-2.0 / BSD，零 AGPL），按 50 页拆分子任务沙箱化异步入库（单批 300s 超时，支持 500 页大手册断点续跑）。
-   * 版本化电气定制分词器（`elec_v1`）：保护 `E.OC1`、`S7-1200`、`X1-3`、`4-20mA` 等编码并生成规范化变体；Qdrant 独立 Collection（`prod` / `baseline` 隔离防 IDF 污染）+ Alias 蓝绿重建；`child_chunks` 持久化至 PG。
-   * 3 种可配置切分策略：`structural`（默认）、`semantic_dynamic`（动态语义断点实验）、`fixed_baseline`（对照）。
-3. **代码级安全护栏与低延迟推理**
-   * **双源安全警示代码级置顶**：局部父块警示 + 按操作意图（接线/拆盖/维修/上电）自动关联手册文档级通用警示；`DANGER` 级一律展开，`WARNING/CAUTION` 限 3 条防警告疲劳。
-   * **跨进程全局并发闸门**：基于 PG `llm_concurrency_slots` + `pg_advisory_xact_lock` 实现多 Worker 全局并发控制与实时排队（`event: queued`），排队超时或 LLM 故障自动降级为 **Retrieval-Only 纯检索模式**。
-   * **强制关闭 Qwen3 默认思考模式**（SGLang `enable_thinking=False` / Ollama `think=False` + 流式 `<think>` 防御剥离），按 A/B 档位执行上下文 Token 硬预算校验。
-   * **生成后确定性参数与引用校验器**：支持单位换算（`0.5kW == 500W`）、范围符、全半角与中文数字规范化，提供 `standard` 流式打标与 `strict` 缓冲拦截双模式。
+### 1. 双网络隔离与企业级安全底座（V1.0）
+* **双网络与零外泄**：`frontend_net` + `backend_net (internal: true)` 隔离部署，PostgreSQL 与 Qdrant 不对局域网暴露端口，Qdrant 强制 API Key；外呼守卫 `OutboundGuard` 严格限制白名单目标。
+* **三员分立与 4 级密级**：`sys_admin` / `sec_admin` / `auditor` / `doc_admin` / `rd_eng` / `field_eng` / `eval_bot` 权限体系（启动门禁 + DB 约束禁止超管），覆盖 `L1_PUBLIC` ~ `L4_RESTRICTED`。
+* **PG 唯一权限真源**：密级与受控部门挂在 `document_families` 文档族上（堵住回滚降密与发新版降密），每次检索由 PG 无缓存直查生成 `allowed_doc_ids` 白名单注入 Qdrant 过滤，Qdrant 仅存不可变 Payload。
+* **防绕过与加密留痕**：`L4` 双人审批（`CHECK (granted_by <> user_id)`）、按 `doc_family_id` 授权（发新版不丢权限）、`messages` 与 `query_traces` 对 `L3/L4` 载荷启用 AES-256-GCM 加密且读取历史实时重检权限。
+* **不可篡改审计链**：`admin_audit_logs` 采用非 Owner 业务账号禁止 `UPDATE/DELETE` + PG `advisory_xact_lock` 串行 SHA-256 哈希链。
 
-## 快速一键启动（RTX 3060 6GB 单机演示档）
+### 2. 电气领域专用入库、去噪与混合检索（V1.0 + V2.0）
+* **100% 商用宽松协议**（MIT / Apache-2.0 / BSD，零 AGPL），按 50 页拆分子任务沙箱化异步入库（支持 500 页大手册断点续跑）。
+* **页眉页脚去噪与安全警示免疫**：入库流水线内置 `normalizer`（仅在页面顶部/底部 12% 区域统计重复页眉页脚，安全警示块强制免疫）。
+* **双向量混合检索 + Cross-Encoder 精排**：Dense（`bge-m3` 语义向量，天然支持中英跨语种）+ Sparse（版本化电气定制分词器 `elec_v1`，保护 `E.OC1`、`S7-1200`、`X1-3`、`4-20mA` 等编码），Qdrant 独立 Collection（`prod` / `baseline` 隔离防 IDF 污染）+ Alias 蓝绿重建。
 
-### 1. 准备宿主机 Ollama（仅 B 档默认模式）
-```bash
-ollama pull qwen3:4b
-# 或（若显存余量充足，需严格 4096 上下文）
-# ollama pull qwen3:8b
-```
+### 3. 代码级安全护栏与低延迟推理（V1.0）
+* **双源安全警示代码级置顶**：局部父块警示 + 按操作意图（接线/拆盖/维修/上电）自动关联手册文档级通用警示；`DANGER` 级强制展开不可折叠，`WARNING/CAUTION` 限 3 条防疲劳。
+* **跨进程全局并发闸门**：基于 PG `llm_concurrency_slots` + `pg_advisory_xact_lock` 实现多 Worker 全局并发控制与排队，超时或 LLM 故障自动降级为 **Retrieval-Only 纯检索模式**。
+* **生成后确定性参数与引用校验器**：支持单位换算（`0.5kW == 500W`）、范围符、全半角与中文数字规范化，提供 `standard` 流式打标与 `strict` 缓冲拦截双模式。
 
-### 2. 一键启动 Docker 服务
-```bash
-cp .env.example .env
-chmod +x scripts/*.sh
-./scripts/start.sh --dev
-```
-* 如在 Linux GPU 服务器切换 **SGLang 容器推理（A 档）**：
+### 4. 沙箱原图预览、双层防拍水印与预览安全协议（V2.0）
+* **零密钥独立沙箱 `preview-renderer`**：仅接入 `backend_net`，无数据库凭据与密钥、只读挂载 PDF 目录；基于 `pypdfium2` 300 DPI 真像素渲染（单页 ≤ 25 MP 内存保护）、512×512 网格瓦片与 `pdfplumber` 示意图区域自动裁剪（`mode=diagram`）。
+* **明暗双水印与取证溯源**：明水印 + 64-bit DCT-QIM 盲水印（经 WebP `quality=94` 压缩后仍 100% 无损提取还原）；`preview_watermarks` Append-Only 存证，支持 `auditor` 按 `watermark_id` 发起取证溯源并记入审计。
+* **防绕过安全协议**：30 秒短效 `X-Preview-Token`（独立密钥）+ 登录 Cookie `uid` 双重核验 + PG `pg_advisory_xact_lock` 原子限流 + `L3/L4` 禁缓存底图。
+* **统一交互体验**：主页右侧精简为「原文切片 / 原图预览 / Trace 透视」三栏，支持鼠标滚轮真像素缩放、左键拖拉、全屏 300 DPI 大图弹窗，手册库每行支持一键「📖 阅览原图」。
+
+### 5. 三层多模态兜底、现场传图与加密评测飞轮（V2.0 + V2.2）
+* **三层兜底引擎（PDF 原生 → CPU `RapidOCR` → VLM）**：
+  * 入库端对扫描页或稀疏文本页自动走 CPU `RapidOCR`（0 显存占用、150 DPI、15s 硬超时、SHA-256 跨版本缓存、低置信度隔离），必要时兜底 VLM；
+  * 离线批注工具 `app/ingestion/vlm_caption_batch.py` 支持 **6GB 显存冷加载会话**（跑完必卸载释放显存）、断点续跑（`diagram_captions`）与双向量写入 Qdrant 生产库。
+* **聊天现场识图（OCR + VLM 混合模式）**：聊天框支持「📷 传图 / `Ctrl+V` 贴图」（PNG/JPEG/WebP 魔数校验 ≤ 4 MB），自动缩放至 ≤ 768px 转 JPEG，本地 CPU `RapidOCR` 提取屏幕/铭牌精确字符 + 本地多模态模型（如 LM Studio `Qwen3.5-4B` Vision）融合识别后直通 RAG 检索，用户气泡固定展示原图并支持点击放大。
+* **加密评测飞轮**：支持在反馈台账一键沉淀至评测回归集，严格隔离回归集（`regression`）与验收集（`holdout`），提供近重复去重（`eval/dedup.py`）与配对非劣效统计检验（`eval/paired_non_inferiority.py`）。
+
+---
+
+## 快速启动（RTX 3060 6GB 单机演示档）
+
+### 1. 准备本地推理引擎（二选一）
+* **方式 A：LM Studio（推荐，原生支持文本 + Vision 多模态识图）**
+  * 加载支持视觉能力的 Apache-2.0 模型（如 `Qwen3.5-4B` Vision），开启 Local Server（默认 `http://localhost:1234`）。
+  * 在 `.env` 中配置 `VLM_BASE_URL=http://host.docker.internal:1234`、`ENABLE_OFFLINE_VLM_CAPTION=true`、`ENABLE_OCR_FALLBACK=true`、`OCR_SERVICE_URL=local`。
+* **方式 B：宿主机 Ollama**
   ```bash
-  ./scripts/start.sh --profile sglang
+  ollama pull qwen3:4b
+  # 若显存余量充足（需严格 4096 上下文）：
+  # ollama pull qwen3:8b
   ```
 
+### 2. 启动 Docker 服务
+```bash
+cp .env.example .env
+# Linux / macOS:
+chmod +x scripts/*.sh
+./scripts/start.sh --dev
+
+# Windows PowerShell:
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+```
+* 如需独立 OCR 微服务容器：追加 `--profile ocr`。
+* 如在 Linux GPU 服务器切换 **SGLang 容器推理（A 档）**：`./scripts/start.sh --profile sglang`。
+
 ### 3. 访问地址
-* Web 前端界面：`http://localhost:8000`
+* Web 统一主页：`http://localhost:8000`
 * API 文档：`http://localhost:8000/docs`
 * Qdrant 本地调试后台（仅 `--dev` 且绑定 `127.0.0.1`）：`http://127.0.0.1:6333/dashboard`
 
 > 开发模式默认种子账号（生产环境必须设 `ALLOW_SEED_DEMO_USERS=false`）：
 > `sysadmin / SysAdmin@2026!`、`secadmin / SecAdmin@2026!`、`auditor / Auditor@2026!`、`docadmin / DocAdmin@2026!`、`rd_eng / RdEng@2026!`、`field_eng / FieldEng@2026!`
 
-## 压测、评测与自动化测试
+---
+
+## 离线图注、压测与自动化测试
 
 ```bash
-# 1. 运行全量单元与安全防绕过测试
+# 1. 运行全量单元与安全防绕过测试（72 项）
+python -m unittest discover -s tests -q
+# 或使用 pytest：
 pytest -v
 
-# 2. W1 硬件压测摸底（实测 TTFT、解码速度、并发排队与降级率）
+# 2. V2.2 离线图注批处理与双向量入库（支持 --dry-run / --persist / --index）
+python -m app.ingestion.vlm_caption_batch --doc-id <DOC_ID> --persist --index
+
+# 3. 硬件压测摸底（实测 TTFT、解码速度、并发排队与降级率）
 python scripts/benchmark_w1.py --base-url http://localhost:8000 --concurrency 1 --requests 10
 
-# 3. Reranker 阈值标定（在验证集上寻优拒答/误拒平衡点）
+# 4. Reranker 阈值标定（在验证集上寻优拒答/误拒平衡点）
 python eval/calibrate_threshold.py --dataset eval/dataset.sample.json
 
-# 4. 独立 Collection 消融评测（structural vs semantic_dynamic vs fixed_baseline）
+# 5. 独立 Collection 消融评测（structural vs semantic_dynamic vs fixed_baseline）
 python eval/run_ablation.py --dataset eval/dataset.sample.json
 ```

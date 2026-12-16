@@ -51,3 +51,7 @@ htmlcov/
 *.log
 .DS_Store
 Thumbs.db
+
+# 5. Internal Docs, Roadmaps & Personal Notes (Keep local only, never push)
+docs/
+
