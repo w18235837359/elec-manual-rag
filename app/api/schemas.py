@@ -114,6 +114,7 @@ class ChatStreamRequest(BaseModel):
     selected_models: List[str] = Field(default_factory=list)
     narrow_doc_ids: List[str] = Field(default_factory=list)
     verification_mode: Optional[Literal["standard", "strict"]] = None
+    image_base64: Optional[str] = Field(default=None, max_length=6_000_000)
 
 
 class FeedbackCreateRequest(BaseModel):

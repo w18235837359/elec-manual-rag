@@ -626,7 +626,7 @@ function showCitationsInDrawer(citations, highlightIndex = null) {
         <div class="cite-card-top">
           <span class="cite-title">[${escapeHtml(c.index)}] 《${escapeHtml(c.file_name)}》</span>
           <span style="display:inline-flex;align-items:center;gap:6px;">
-            <button type="button" class="btn-ghost v1-tbtn" data-open-diag-doc="${escapeHtml(c.doc_id || "")}" data-open-diag-name="${escapeHtml(c.file_name || "")}" data-open-diag-page="${escapeHtml(c.page_start || 1)}">查看示意图</button>
+            <button type="button" class="btn-ghost v1-tbtn" data-open-diag-doc="${escapeHtml(c.doc_id || "")}" data-open-diag-name="${escapeHtml(c.file_name || "")}" data-open-diag-page="${escapeHtml(c.page_start || 1)}">查看原图</button>
             <span class="badge badge-l2">${escapeHtml(c.page_label)}</span>
           </span>
         </div>
@@ -726,6 +726,9 @@ async function sendChat(queryText) {
     if (el) el.className = `step-dot ${cls}`;
   };
 
+  const pendingImg = state.pendingChatImageBase64 || null;
+  if (typeof window.clearPendingChatImage === "function") window.clearPendingChatImage();
+
   const resp = await apiFetch("/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -735,6 +738,7 @@ async function sendChat(queryText) {
       selected_brands: Array.from(state.selectedBrands),
       selected_models: Array.from(state.selectedModels),
       verification_mode: state.verifyMode,
+      image_base64: pendingImg,
     }),
   });
   if (!resp.ok) {
@@ -773,6 +777,17 @@ async function sendChat(queryText) {
       } else if (evName === "meta") {
         traceId = data.trace_id;
         state.currentSessionId = data.session_id;
+        if (data.image_analysis) {
+          const ia = data.image_analysis;
+          const noticeEl = aMsg.querySelector(".slot-notice");
+          if (noticeEl) {
+            if (ia.status === "ocr_ok" || ia.status === "vlm_ok") {
+              noticeEl.innerHTML = `<div class="verify-banner ok">📷 识图成功（${escapeHtml(ia.engine)}）：${escapeHtml(ia.extracted_hint || "")}</div>`;
+            } else if (ia.message) {
+              noticeEl.innerHTML = `<div class="verify-banner warn">📷 ${escapeHtml(ia.message)}</div>`;
+            }
+          }
+        }
         setStep("auth", "done");
         setStep("safety", "active");
       } else if (evName === "safety_warning") {
@@ -1885,11 +1900,11 @@ initSession();
     if (diag.diagramCount > 1) {
       for (let i = 0; i < diag.diagramCount; i += 1) {
         const active = diag.mode === "diagram" && diag.diagramIndex === i ? " active" : "";
-        btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="${i}">示意图 ${i + 1}</button>`);
+        btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="${i}">图示 ${i + 1}</button>`);
       }
     } else {
       const active = diag.mode === "diagram" ? " active" : "";
-      btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="0">仅看示意图</button>`);
+      btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="0">图示裁剪</button>`);
     }
     const fullActive = diag.mode === "full" ? " active" : "";
     btns.push(`<button type="button" class="btn-ghost v1-tbtn${fullActive}" data-v1-full="1">整页原图</button>`);
@@ -1974,7 +1989,7 @@ initSession();
         pane.classList.toggle("hidden", activeInsp !== "diagram");
       }
     }
-    if (btn) btn.textContent = diag.hdModal ? "✕ 关闭大图 (ESC)" : "🔍 查看高清原图";
+    if (btn) btn.textContent = diag.hdModal ? "✕ 关闭大图 (ESC)" : "🔍 高清大图";
     diag.baseW = 0;
   }
 
@@ -2216,3 +2231,68 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("change", (e) => {
   if (e.target.id === "flywheel-split-select") loadEvalFlywheel();
 });
+
+
+// ==================== V2.2 Chat Image Upload & Paste (PNG/JPEG/WebP <= 4MB) ====================
+(function initChatImageUpload() {
+  const MAX_BYTES = 4 * 1024 * 1024;
+  const ALLOWED_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+  function clearPendingChatImage() {
+    state.pendingChatImageBase64 = null;
+    const bar = document.getElementById("chat-img-preview-bar");
+    const inp = document.getElementById("chat-img-input");
+    const thumb = document.getElementById("chat-img-thumb");
+    if (bar) bar.classList.add("hidden");
+    if (inp) inp.value = "";
+    if (thumb) thumb.removeAttribute("src");
+  }
+  window.clearPendingChatImage = clearPendingChatImage;
+
+  function loadImageFile(file) {
+    if (!file) return;
+    if (!ALLOWED_TYPES.has(file.type)) {
+      showToast("仅支持 PNG、JPEG 或 WebP 格式图片", "err");
+      return;
+    }
+    if (file.size > MAX_BYTES) {
+      showToast("图片体积超过 4 MB 上限，请压缩后再上传", "err");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.pendingChatImageBase64 = String(reader.result || "");
+      const bar = document.getElementById("chat-img-preview-bar");
+      const thumb = document.getElementById("chat-img-thumb");
+      const nameEl = document.getElementById("chat-img-name");
+      if (thumb) thumb.src = state.pendingChatImageBase64;
+      if (nameEl) nameEl.textContent = `${file.name || "粘贴截图"} (${(file.size / 1024).toFixed(1)} KB)`;
+      if (bar) bar.classList.remove("hidden");
+    };
+    reader.readAsDataURL(file);
+  }
+
+  const btn = document.getElementById("chat-img-btn");
+  const fileInp = document.getElementById("chat-img-input");
+  const clearBtn = document.getElementById("chat-img-clear");
+  const chatInput = document.getElementById("chat-input");
+
+  if (btn && fileInp) btn.addEventListener("click", () => fileInp.click());
+  if (fileInp) fileInp.addEventListener("change", () => loadImageFile(fileInp.files?.[0]));
+  if (clearBtn) clearBtn.addEventListener("click", clearPendingChatImage);
+  if (chatInput) {
+    chatInput.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items || [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            loadImageFile(f);
+            break;
+          }
+        }
+      }
+    });
+  }
+})();

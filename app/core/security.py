@@ -34,6 +34,7 @@ class OutboundGuard:
     def from_settings(cls, settings: Settings) -> "OutboundGuard":
         hosts = set(settings.allowed_outbound_host_set)
         hosts.add("preview-renderer")
+        hosts.add("ocr-service")
         return cls(allowed_hosts=hosts)
 
     def validate_url(self, url: str) -> str:

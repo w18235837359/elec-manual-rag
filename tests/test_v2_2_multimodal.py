@@ -74,7 +74,7 @@ class TestV22Multimodal(unittest.TestCase):
         self.assertEqual(ok.vlm_model_name, "qwen2.5vl:7b")
 
     def test_defaults_zero_vram_disabled_providers(self) -> None:
-        s = Settings()
+        s = Settings(_env_file=None)
         g = OutboundGuard.from_settings(s)
         self.assertFalse(s.enable_ocr_fallback)
         self.assertFalse(s.enable_offline_vlm_caption)
@@ -233,6 +233,21 @@ class TestV22Multimodal(unittest.TestCase):
             )
         )
         self.assertEqual(saved, [(5, 0, (10.0, 20.0, 200.0, 220.0))])
+
+    def test_chat_image_magic_validation(self) -> None:
+        import base64
+        from app.generation.orchestrator import decode_and_validate_chat_image
+
+        valid_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+        self.assertTrue(decode_and_validate_chat_image(f"data:image/png;base64,{valid_png}").startswith(b"\x89PNG"))
+
+        fake_svg = base64.b64encode(b"<svg onload=alert(1)></svg>").decode("ascii")
+        with self.assertRaises(ValueError):
+            decode_and_validate_chat_image(fake_svg)
+
+        oversized = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1024).decode("ascii")
+        with self.assertRaises(ValueError):
+            decode_and_validate_chat_image(oversized, max_bytes=128)
 
 
 if __name__ == "__main__":

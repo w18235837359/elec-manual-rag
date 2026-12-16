@@ -303,9 +303,30 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
         diagram_index: int,
         context_hint: str = "",
     ) -> DiagramCaptionResult:
+        import io
         import httpx
 
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        # Normalize & downscale (max side <= 768px) to JPEG for LM Studio compatibility and 3x faster vision encoding
+        mime = "image/jpeg"
+        send_bytes = image_bytes
+        try:
+            from PIL import Image
+
+            pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            max_side = 768
+            if max(pil.width, pil.height) > max_side:
+                pil.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            pil.save(buf, format="JPEG", quality=85, optimize=True)
+            send_bytes = buf.getvalue()
+            mime = "image/jpeg"
+        except Exception:
+            if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            else:
+                mime = "image/jpeg"
+
+        b64 = base64.b64encode(send_bytes).decode("ascii")
         user_prompt = VLM_ELECTRICAL_CAPTION_PROMPT
         if context_hint:
             user_prompt = f"{user_prompt}\n页面上下文参考：{context_hint[:200]}"
@@ -328,13 +349,19 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
                 raw_text = str(resp.json().get("message", {}).get("content") or "").strip()
             else:
                 headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+                endpoint = (
+                    f"{self.base_url}/chat/completions"
+                    if self.base_url.endswith("/v1")
+                    else f"{self.base_url}/v1/chat/completions"
+                )
                 resp = await client.post(
-                    f"{self.base_url}/v1/chat/completions",
+                    endpoint,
                     headers=headers,
                     json={
                         "model": self.model_name,
                         "temperature": 0.0,
                         "max_tokens": 220,
+                        "reasoning_effort": "none",
                         "messages": [
                             {
                                 "role": "user",
@@ -342,7 +369,7 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
                                     {"type": "text", "text": user_prompt},
                                     {
                                         "type": "image_url",
-                                        "image_url": {"url": f"data:image/webp;base64,{b64}"},
+                                        "image_url": {"url": f"data:{mime};base64,{b64}"},
                                     },
                                 ],
                             }

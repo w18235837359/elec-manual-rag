@@ -97,6 +97,7 @@ async def chat_stream(
         selected_models=body.selected_models,
         narrow_doc_ids=body.narrow_doc_ids or None,
         verification_mode=body.verification_mode,
+        image_base64=body.image_base64,
     )
     return StreamingResponse(
         generator,

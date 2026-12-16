@@ -22,12 +22,19 @@ from app.core.metrics import (
     SECURITY_BLOCKS_TOTAL,
     VERIFIER_WARNINGS_TOTAL,
 )
-from app.core.security import FieldCipher
+from app.core.security import FieldCipher, OutboundGuard
 from app.generation.llm_client import LocalLLMClient
 from app.generation.prompts import build_budgeted_messages, format_citations_and_context
 from app.generation.query_processor import QueryProcessor
 from app.generation.verifier import DeterministicVerifier
 from app.ingestion.model_matcher import ModelMatcher
+from app.ingestion.multimodal import (
+    DisabledVlmProvider,
+    NoopOcrProvider,
+    build_ocr_provider,
+    build_vlm_provider,
+    recognize_page_with_timeout_and_cache,
+)
 from app.ingestion.safety_extractor import SafetyWarningRecord, build_pinned_safety_warnings
 from app.retrieval.hybrid_retriever import HybridRetriever, RetrievalOutcome
 from app.storage.postgres import ConcurrencyQueueTimeoutError, PostgresRepository
@@ -37,6 +44,27 @@ logger = logging.getLogger(__name__)
 
 def format_sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def decode_and_validate_chat_image(image_base64: str, max_bytes: int = 4 * 1024 * 1024) -> bytes:
+    """Strictly decode base64 chat image and verify PNG/JPEG/WebP magic header (anti-XSS/polyglot)."""
+    import base64
+
+    raw_b64 = (image_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:image/"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise ValueError("上传图片不是有效的 Base64 编码。") from exc
+    if not data or len(data) > max_bytes:
+        raise ValueError("上传图片为空或超过 4 MB 上限。")
+    is_png = data.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = data.startswith(b"\xff\xd8\xff")
+    is_webp = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if not (is_png or is_jpeg or is_webp):
+        raise ValueError("仅支持 PNG、JPEG 或 WebP 格式的现场图片。")
+    return data
 
 
 class RagOrchestrator:
@@ -57,6 +85,54 @@ class RagOrchestrator:
         self.cipher = cipher
         self.query_processor = QueryProcessor(llm)
         self.verifier = DeterministicVerifier()
+        self._guard = OutboundGuard.from_settings(settings)
+
+    async def _analyze_chat_image(self, image_base64: str) -> Dict[str, Any]:
+        """Extract retrieval hints from an uploaded field photo via pluggable CPU OCR / offline VLM."""
+        img_bytes = decode_and_validate_chat_image(image_base64)
+        ocr = build_ocr_provider(self.settings, self._guard)
+        if not isinstance(ocr, NoopOcrProvider):
+            res = await recognize_page_with_timeout_and_cache(
+                ocr,
+                img_bytes,
+                confidence_threshold=self.settings.ocr_confidence_threshold,
+            )
+            if res.text:
+                return {
+                    "status": "ocr_ok",
+                    "engine": res.engine,
+                    "confidence": res.confidence,
+                    "extracted_hint": res.text[:500],
+                }
+        vlm = build_vlm_provider(self.settings, self._guard)
+        if not isinstance(vlm, DisabledVlmProvider):
+            try:
+                cap = await vlm.caption_diagram(
+                    image_bytes=img_bytes,
+                    doc_id="chat_upload",
+                    pdf_page_index=1,
+                    diagram_index=0,
+                    context_hint="现场故障排查实拍照片",
+                )
+                return {
+                    "status": "vlm_ok",
+                    "engine": cap.vlm_model,
+                    "extracted_hint": cap.caption_text[:500],
+                }
+            except Exception as exc:
+                logger.warning("Chat image VLM analysis failed gracefully: %s", exc)
+                return {
+                    "status": "vlm_error",
+                    "engine": getattr(vlm, "model_name", "vlm"),
+                    "extracted_hint": "",
+                    "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
+                }
+        return {
+            "status": "unconfigured",
+            "engine": "none",
+            "extracted_hint": "",
+            "message": "已接收现场图片；当前未启用本地 OCR/VLM 引擎，已按您的文字描述完成检索。",
+        }
 
     async def stream_answer(
         self,
@@ -67,6 +143,7 @@ class RagOrchestrator:
         selected_models: Optional[Sequence[str]] = None,
         narrow_doc_ids: Optional[Sequence[str]] = None,
         verification_mode: Optional[str] = None,
+        image_base64: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Yield SSE formatted events adhering to TDD v2.2 contract."""
         assert_can_query_business_rag(user)
@@ -95,9 +172,21 @@ class RagOrchestrator:
         dict_rows = await self.pg.list_device_models_dict()
         matcher = ModelMatcher.from_dict_rows(dict_rows)
 
+        # Optional V2.2 Field Photo Analysis (OCR / VLM pluggable)
+        image_analysis: Optional[Dict[str, Any]] = None
+        effective_query = query
+        if image_base64:
+            try:
+                image_analysis = await self._analyze_chat_image(image_base64)
+                hint = str(image_analysis.get("extracted_hint") or "").strip()
+                if hint:
+                    effective_query = f"{query}\n[现场图片识图线索] {hint}"
+            except ValueError as exc:
+                image_analysis = {"status": "invalid_image", "engine": "none", "extracted_hint": "", "message": str(exc)}
+
         # Step 1: Query processing (Turn 1 = zero LLM call!)
         pq = await self.query_processor.process(
-            raw_query=query,
+            raw_query=effective_query,
             history=llm_safe_history,
             matcher=matcher,
             selected_models=selected_models,
@@ -236,6 +325,7 @@ class RagOrchestrator:
                 "crag_retried": crag_retried,
                 "query_path": query_path,
                 "top1_rerank_score": round(outcome.top1_score, 4),
+                "image_analysis": image_analysis,
             },
         )
 

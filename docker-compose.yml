@@ -200,6 +200,22 @@ services:
       timeout: 5s
       retries: 15
 
+  # Optional Lightweight CPU RapidOCR Service (0 MB GPU VRAM; start via `docker compose --profile ocr up -d ocr-service`)
+  ocr-service:
+    profiles: ["ocr"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "ocr_service.main:app", "--host", "0.0.0.0", "--port", "8300"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend_net
+
   # Read-only bridge exposing ONLY internal 9090/metrics to company Prometheus subnet (with Bearer auth)
   metrics-proxy:
     image: nginx:1.27.3-alpine

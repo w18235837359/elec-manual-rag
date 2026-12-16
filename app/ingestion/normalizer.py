@@ -218,3 +218,105 @@ class HeaderFooterCleaner:
                         to_remove.add(item)
 
         return to_remove
+
+
+def inspect_pdf_and_clean_blocks(
+    pdf_path: str,
+    blocks: Sequence[object],
+    vector_edge_threshold: int = 1500,
+) -> Tuple[List[object], Dict[str, str], List[int]]:
+    """Bridge real PDF files into Step A (page_label_map + diagram_pages) & Step B (header/footer cleaning).
+
+    Never strips table blocks or V1 safety-warning lines; gracefully falls back on any pdfplumber error.
+    """
+    try:
+        import pdfplumber
+    except ImportError:
+        return list(blocks), {}, []
+
+    metas: List[PageInspectionMeta] = []
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            for idx, page in enumerate(pdf.pages, start=1):
+                ph = float(page.height or 0.0)
+                if ph <= 0:
+                    continue
+                vec_edges = len(page.curves or []) + len(page.lines or []) + len(page.edges or [])
+                large_bmps = sum(
+                    1
+                    for im in (page.images or [])
+                    if (float(im["x1"]) - float(im["x0"])) >= 150.0
+                    and (float(im["bottom"]) - float(im["top"])) >= 150.0
+                )
+                table_bboxes = [t.bbox for t in (page.find_tables() or []) if getattr(t, "bbox", None)]
+                lines: List[PositionedLine] = []
+                for wline in page.extract_text_lines() or []:
+                    txt = (wline.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    top = float(wline.get("top", 0.0))
+                    bottom = float(wline.get("bottom", top))
+                    in_tbl = any(
+                        top >= (tb[1] - 2.0) and bottom <= (tb[3] + 2.0)
+                        for tb in table_bboxes
+                    )
+                    lines.append(
+                        PositionedLine(
+                            page_num=idx,
+                            text=txt,
+                            top=top,
+                            bottom=bottom,
+                            page_height=ph,
+                            in_table_bbox=in_tbl,
+                        )
+                    )
+                metas.append(
+                    PageInspectionMeta(
+                        page_num=idx,
+                        page_height=ph,
+                        vector_edge_count=vec_edges,
+                        large_bitmap_count=large_bmps,
+                        lines=lines,
+                    )
+                )
+    except Exception:
+        return list(blocks), {}, []
+
+    page_label_map, diagram_pages = extract_page_labels_and_diagrams(
+        metas, vector_edge_threshold=vector_edge_threshold
+    )
+    cleaner = HeaderFooterCleaner()
+    noise_indices = cleaner.detect_noise_line_indices(metas)
+    if not noise_indices:
+        return list(blocks), page_label_map, diagram_pages
+
+    # Build normalized set of noise lines per page and strip them from non-table blocks
+    noise_norm_by_page: Dict[int, Set[str]] = {}
+    meta_by_page = {m.page_num: m for m in metas}
+    for pno, lidx in noise_indices:
+        page_meta = meta_by_page.get(pno)
+        if page_meta and 0 <= lidx < len(page_meta.lines):
+            noise_norm_by_page.setdefault(pno, set()).add(
+                normalize_digits_for_repeat(page_meta.lines[lidx].text)
+            )
+    cleaned_blocks: List[object] = []
+    for blk in blocks:
+        btype = getattr(blk, "block_type", "text")
+        pno = int(getattr(blk, "page_num", 0) or 0)
+        text = str(getattr(blk, "text", "") or "")
+        noise_set = noise_norm_by_page.get(pno)
+        if btype == "table" or not noise_set or not text:
+            cleaned_blocks.append(blk)
+            continue
+        kept_lines = [
+            ln
+            for ln in text.splitlines()
+            if classify_safety_severity(ln) is not None
+            or normalize_digits_for_repeat(ln) not in noise_set
+        ]
+        new_text = "\n".join(kept_lines).strip()
+        if new_text:
+            blk.text = new_text  # type: ignore[attr-defined]
+            cleaned_blocks.append(blk)
+
+    return cleaned_blocks, page_label_map, diagram_pages

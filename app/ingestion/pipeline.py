@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.metrics import INGESTION_JOBS_TOTAL
 from app.ingestion.chunker import ElectricalManualChunker
 from app.ingestion.model_matcher import ModelMatcher
+from app.ingestion.normalizer import inspect_pdf_and_clean_blocks
 from app.ingestion.parsers.base import ParsedBlock
 from app.ingestion.parsers.docling_parser import get_parser
 from app.ingestion.tokenizer import ElectricalTokenizer
@@ -149,6 +150,30 @@ class IngestionPipeline:
                     progress_pct=min(60, int(p_end / max(1, total_pages) * 60)),
                     last_completed_page=p_end,
                 )
+
+            # Step 1.5 (V2): Extract printed page labels + diagram_pages & clean cross-page headers/footers
+            await self.pg.update_job_progress(job_id, stage="normalizing_pages", progress_pct=62)
+            all_blocks, page_label_map, diagram_pages = await asyncio.to_thread(
+                inspect_pdf_and_clean_blocks,
+                file_path,
+                all_blocks,
+            )
+            from psycopg.types.json import Jsonb
+
+            async with self.pg.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE documents
+                        SET page_label_map = %s,
+                            diagram_pages = %s,
+                            parser_version = 'v2.2_normalizer',
+                            updated_at = NOW()
+                        WHERE doc_id = %s
+                        """,
+                        (Jsonb(page_label_map), diagram_pages, doc_id),
+                    )
+                await conn.commit()
 
             # Step 2: Load device model dict & chunk document
             await self.pg.update_job_progress(job_id, stage="chunking", progress_pct=65)
