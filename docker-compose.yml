@@ -140,6 +140,35 @@ services:
       model-service:
         condition: service_healthy
 
+  # V2.0 Sandboxed PDF preview renderer: backend_net only, ZERO secrets, RO PDF mount, non-root, <=25MP
+  preview-renderer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["uvicorn", "preview_renderer.main:app", "--host", "0.0.0.0", "--port", "8200", "--workers", "1"]
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    mem_limit: 2g
+    cpus: 2.0
+    environment:
+      UPLOAD_STORAGE_DIR: /data/uploads
+      PREVIEW_RENDER_WORKERS: ${PREVIEW_RENDER_WORKERS:-2}
+      PREVIEW_MAX_PENDING: ${PREVIEW_MAX_PENDING:-12}
+      PREVIEW_RENDER_TIMEOUT_SEC: ${PREVIEW_RENDER_TIMEOUT_SEC:-10.0}
+      PREVIEW_MAX_MEGAPIXELS: ${PREVIEW_MAX_MEGAPIXELS:-25.0}
+    networks:
+      - backend_net
+    volumes:
+      - uploads_data:/data/uploads:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8200/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   # Stateless multi-worker API & Web UI gateway (binds 127.0.0.1:8000 in prod behind Nginx TLS)
   rag-app:
     build:

@@ -350,6 +350,10 @@ function applyRoleVisibility(user) {
   const usersTabBtn = document.getElementById("tab-btn-users");
   usersTabBtn.classList.toggle("hidden", !(isSuper || isSysOrSec || isAuditor));
   usersTabBtn.textContent = isSuper ? "账号管理" : "三员治理";
+  const fwTabBtn = document.getElementById("tab-btn-flywheel");
+  if (fwTabBtn) {
+    fwTabBtn.classList.toggle("hidden", !(isSuper || user.role === "doc_admin" || user.role === "sec_admin" || isAuditor));
+  }
   document.getElementById("tab-btn-audit").classList.toggle("hidden", !isAuditor);
 
   document.getElementById("upload-card").classList.toggle("hidden", !isDocAdmin);
@@ -391,6 +395,7 @@ function switchTab(tabName) {
     loadTraces();
     if (canViewFeedbackBoard(state.user?.role)) loadFeedback();
   }
+  if (tabName === "flywheel") loadEvalFlywheel();
   if (tabName === "users") { loadDepartments(); loadUsers(); loadApprovals(); }
   if (tabName === "audit") loadAuditLogs();
 }
@@ -398,6 +403,8 @@ function switchTab(tabName) {
 function switchInspectorTab(name) {
   document.querySelectorAll(".insp-tab").forEach((b) => b.classList.toggle("active", b.dataset.insp === name));
   document.getElementById("inspector-citations").classList.toggle("hidden", name !== "citations");
+  const diagEl = document.getElementById("inspector-diagram");
+  if (diagEl) diagEl.classList.toggle("hidden", name !== "diagram");
   document.getElementById("inspector-trace").classList.toggle("hidden", name !== "trace");
 }
 
@@ -618,7 +625,10 @@ function showCitationsInDrawer(citations, highlightIndex = null) {
       return `<div class="cite-card${hl}" id="cite-card-${c.index}">
         <div class="cite-card-top">
           <span class="cite-title">[${escapeHtml(c.index)}] 《${escapeHtml(c.file_name)}》</span>
-          <span class="badge badge-l2">${escapeHtml(c.page_label)}</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">
+            <button type="button" class="btn-ghost v1-tbtn" data-open-diag-doc="${escapeHtml(c.doc_id || "")}" data-open-diag-name="${escapeHtml(c.file_name || "")}" data-open-diag-page="${escapeHtml(c.page_start || 1)}">查看示意图</button>
+            <span class="badge badge-l2">${escapeHtml(c.page_label)}</span>
+          </span>
         </div>
         <div class="score-bar-track"><div class="score-bar-fill" style="width:${pct}%"></div></div>
         <div class="cite-meta">
@@ -633,6 +643,9 @@ function showCitationsInDrawer(citations, highlightIndex = null) {
   if (highlightIndex) {
     const target = document.getElementById(`cite-card-${highlightIndex}`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  if (typeof window.openV1DiagramPreview === "function" && citations[0] && citations[0].doc_id) {
+    window.openV1DiagramPreview(citations[0].doc_id, citations[0].file_name, citations[0].page_start || 1, false);
   }
 }
 
@@ -859,8 +872,11 @@ async function loadDocuments() {
       <td><span class="badge">${escapeHtml(d.status)}</span></td>
       <td>${escapeHtml(d.page_count || 0)} 页 / ${escapeHtml(d.chunk_count || 0)} 块</td>
       <td>
-        ${isDocAdmin ? `<button class="btn-ghost doc-versions-btn" data-doc="${escapeHtml(d.doc_id)}">版本</button>
-        <button class="btn-ghost btn-danger-ghost doc-del-btn" data-doc="${escapeHtml(d.doc_id)}">软删</button>` : "-"}
+        <span style="display:inline-flex;gap:5px;flex-wrap:wrap;">
+          ${state.user?.role !== "auditor" ? `<button class="btn-primary doc-preview-btn" style="padding:4px 9px;font-size:11.5px;" data-open-hd-doc="${escapeHtml(d.doc_id)}" data-open-hd-name="${escapeHtml(d.file_name)}">📖 阅览原图</button>` : ""}
+          ${isDocAdmin ? `<button class="btn-ghost doc-versions-btn" data-doc="${escapeHtml(d.doc_id)}">版本</button>
+          <button class="btn-ghost btn-danger-ghost doc-del-btn" data-doc="${escapeHtml(d.doc_id)}">软删</button>` : ""}
+        </span>
       </td>
     </tr>`
     )
@@ -1793,3 +1809,410 @@ document.getElementById("refresh-approvals-btn").addEventListener("click", loadA
 document.getElementById("refresh-audit-btn").addEventListener("click", loadAuditLogs);
 
 initSession();
+
+
+// ==================== V2 Integrated Diagram Inspector in V1 Chat ====================
+(function initV1DiagramPreview() {
+  const diag = {
+    docId: "",
+    fileName: "",
+    page: 1,
+    pageCount: 0,
+    mode: "diagram",
+    diagramIndex: 0,
+    diagramCount: 0,
+    dpi: 200,
+    hdModal: false,
+    token: "",
+    blobUrl: "",
+    scale: 1,
+    baseW: 0,
+    panX: 0,
+    panY: 0,
+    dragging: false,
+    sx: 0,
+    sy: 0,
+    ox: 0,
+    oy: 0,
+  };
+
+  function computeBaseWidth() {
+    const img = document.getElementById("v1-diag-img");
+    const stage = document.getElementById("v1-diag-stage");
+    if (!img || !stage || !img.naturalWidth || !img.naturalHeight) return 0;
+    const availW = Math.max(240, stage.clientWidth - 24);
+    const availH = Math.max(240, stage.clientHeight - 24);
+    const fitScale = Math.min(availW / img.naturalWidth, availH / img.naturalHeight, 1);
+    return Math.max(120, Math.round(img.naturalWidth * fitScale));
+  }
+
+  function applyTransform() {
+    const layer = document.getElementById("v1-diag-layer");
+    const img = document.getElementById("v1-diag-img");
+    const resetBtn = document.getElementById("v1-diag-zoom-reset");
+    if (!diag.baseW) diag.baseW = computeBaseWidth();
+    if (img && diag.baseW > 0) {
+      // 直接改变真实像素宽度（不用 CSS scale），浏览器直接从 300 DPI 原图全分辨率重采样，绝不发虚！
+      img.style.width = `${Math.round(diag.baseW * diag.scale)}px`;
+      img.style.height = "auto";
+    }
+    if (layer) {
+      layer.style.transform = `translate(${Math.round(diag.panX)}px, ${Math.round(diag.panY)}px)`;
+      layer.classList.toggle("dragging", diag.dragging);
+    }
+    if (resetBtn) resetBtn.textContent = `${Math.round(diag.scale * 100)}%`;
+  }
+
+  function resetTransform() {
+    diag.baseW = computeBaseWidth();
+    diag.scale = 1;
+    diag.panX = 0;
+    diag.panY = 0;
+    applyTransform();
+  }
+
+  function setErr(msg) {
+    const el = document.getElementById("v1-diag-err");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("hidden", !msg);
+  }
+
+  function renderModeButtons() {
+    const wrap = document.getElementById("v1-diag-mode-btns");
+    if (!wrap) return;
+    const btns = [];
+    if (diag.diagramCount > 1) {
+      for (let i = 0; i < diag.diagramCount; i += 1) {
+        const active = diag.mode === "diagram" && diag.diagramIndex === i ? " active" : "";
+        btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="${i}">示意图 ${i + 1}</button>`);
+      }
+    } else {
+      const active = diag.mode === "diagram" ? " active" : "";
+      btns.push(`<button type="button" class="btn-ghost v1-tbtn${active}" data-v1-didx="0">仅看示意图</button>`);
+    }
+    const fullActive = diag.mode === "full" ? " active" : "";
+    btns.push(`<button type="button" class="btn-ghost v1-tbtn${fullActive}" data-v1-full="1">整页原图</button>`);
+    wrap.innerHTML = btns.join("");
+  }
+
+  async function fetchImage() {
+    if (!diag.docId || !diag.token) return;
+    setErr("");
+    const foot = document.getElementById("v1-diag-foot");
+    const reqDpi = diag.hdModal ? 300 : diag.dpi;
+    if (foot) foot.textContent = `独立沙箱 ${reqDpi} DPI 高清渲染中...`;
+    const params = new URLSearchParams({ dpi: String(reqDpi), mode: diag.mode });
+    if (diag.mode === "diagram") params.set("diagram_index", String(diag.diagramIndex));
+    try {
+      const res = await fetch(
+        `/api/v1/documents/${encodeURIComponent(diag.docId)}/pages/${diag.page}/preview?${params}`,
+        {
+          credentials: "same-origin",
+          headers: { "X-Preview-Token": diag.token, Accept: "image/webp,image/jpeg,*/*" },
+        }
+      );
+      if (!res.ok) {
+        let msg = `预览失败（HTTP ${res.status}）`;
+        try {
+          const j = await res.json();
+          msg = j?.error?.message || j?.detail || msg;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      if (diag.mode === "diagram") {
+        const cnt = Number(res.headers.get("X-Diagram-Count") || "0");
+        if (!Number.isNaN(cnt)) diag.diagramCount = cnt;
+      }
+      const actualMode = res.headers.get("X-Render-Mode") || "full";
+      const blob = await res.blob();
+      if (diag.blobUrl) URL.revokeObjectURL(diag.blobUrl);
+      diag.blobUrl = URL.createObjectURL(blob);
+      const img = document.getElementById("v1-diag-img");
+      const layer = document.getElementById("v1-diag-layer");
+      const empty = document.getElementById("v1-diag-empty");
+      if (layer) layer.classList.remove("hidden");
+      if (empty) empty.classList.add("hidden");
+      if (img) {
+        img.onload = () => {
+          diag.baseW = 0;
+          resetTransform();
+        };
+        img.src = diag.blobUrl;
+      }
+      renderModeButtons();
+      if (foot) {
+        const label = actualMode === "diagram" ? `示意图 ${diag.diagramIndex + 1}/${Math.max(1, diag.diagramCount)}` : "整页原图";
+        foot.textContent = `${label} · ${reqDpi} DPI · ${(blob.size / 1024).toFixed(1)} KB · 滚轮缩放 / 左键拖拉 / 双击复位`;
+      }
+    } catch (err) {
+      setErr(err.message || String(err));
+    }
+  }
+
+  let diagHomeParent = null;
+  let diagHomeNextSibling = null;
+
+  function setHdModalState(open) {
+    const pane = document.getElementById("inspector-diagram");
+    const btn = document.getElementById("v1-diag-open-hd");
+    if (!pane) return;
+    diag.hdModal = Boolean(open);
+    if (diag.hdModal) {
+      if (pane.parentNode !== document.body) {
+        diagHomeParent = pane.parentNode;
+        diagHomeNextSibling = pane.nextSibling;
+        document.body.appendChild(pane);
+      }
+      pane.classList.remove("hidden");
+      pane.classList.add("hd-modal");
+    } else {
+      pane.classList.remove("hd-modal");
+      if (diagHomeParent && pane.parentNode === document.body) {
+        diagHomeParent.insertBefore(pane, diagHomeNextSibling);
+        const activeInsp = document.querySelector(".insp-tab.active")?.dataset?.insp;
+        pane.classList.toggle("hidden", activeInsp !== "diagram");
+      }
+    }
+    if (btn) btn.textContent = diag.hdModal ? "✕ 关闭大图 (ESC)" : "🔍 查看高清原图";
+    diag.baseW = 0;
+  }
+
+  async function openDiagram(docId, fileName, page, switchTab = true, options = {}) {
+    if (!docId) return;
+    const openFullscreen = Boolean(options.fullscreen);
+    if (openFullscreen) {
+      setHdModalState(true);
+    } else if (switchTab) {
+      switchInspectorTab("diagram");
+    }
+    diag.docId = docId;
+    diag.fileName = fileName || docId;
+    diag.page = Math.max(1, Number(page) || 1);
+    diag.mode = options.mode || "diagram";
+    diag.diagramIndex = 0;
+    diag.diagramCount = 0;
+    const titleEl = document.getElementById("v1-diag-title");
+    const pageEl = document.getElementById("v1-diag-page");
+    const pageInp = document.getElementById("v1-diag-page-input");
+    if (titleEl) titleEl.textContent = diag.fileName;
+    if (pageEl) pageEl.textContent = `P.${diag.page}`;
+    if (pageInp) pageInp.value = String(diag.page);
+    setErr("");
+    try {
+      const res = await apiFetch(
+        `/documents/${encodeURIComponent(diag.docId)}/pages/${diag.page}/preview-token`,
+        { method: "POST" }
+      );
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j?.error?.message || `签发预览令牌失败（HTTP ${res.status}）`);
+      }
+      const data = await res.json();
+      diag.token = data.preview_token;
+      diag.pageCount = Number(data.page_count || 0);
+      if (pageInp && diag.pageCount > 0) pageInp.max = String(diag.pageCount);
+      if (pageEl) {
+        const total = diag.pageCount > 0 ? ` / ${diag.pageCount}` : "";
+        const printed = data.printed_page_label ? ` · 印${data.printed_page_label}` : "";
+        pageEl.textContent = `P.${diag.page}${total}${printed}`;
+      }
+      await fetchImage();
+    } catch (err) {
+      setErr(err.message || String(err));
+    }
+  }
+
+  window.openV1DiagramPreview = openDiagram;
+
+  // Bind delegated click events for citation "查看示意图" & toolbar controls
+  document.addEventListener("click", (e) => {
+    const hdDocBtn = e.target.closest("[data-open-hd-doc]");
+    if (hdDocBtn) {
+      openDiagram(
+        hdDocBtn.dataset.openHdDoc,
+        hdDocBtn.dataset.openHdName,
+        1,
+        false,
+        { fullscreen: true, mode: "full" }
+      );
+      return;
+    }
+    const openBtn = e.target.closest("[data-open-diag-doc]");
+    if (openBtn) {
+      openDiagram(
+        openBtn.dataset.openDiagDoc,
+        openBtn.dataset.openDiagName,
+        Number(openBtn.dataset.openDiagPage) || 1,
+        true
+      );
+      return;
+    }
+    const idxBtn = e.target.closest("[data-v1-didx]");
+    if (idxBtn && diag.docId) {
+      diag.mode = "diagram";
+      diag.diagramIndex = Number(idxBtn.dataset.v1Didx) || 0;
+      fetchImage();
+      return;
+    }
+    if (e.target.closest("[data-v1-full]") && diag.docId) {
+      diag.mode = "full";
+      fetchImage();
+      return;
+    }
+    if (e.target.id === "v1-diag-open-hd") {
+      setHdModalState(!diag.hdModal);
+      if (diag.docId && diag.token) fetchImage();
+    } else if (e.target.id === "v1-diag-zoom-in") {
+      diag.scale = Math.min(5, Number((diag.scale + 0.25).toFixed(2)));
+      applyTransform();
+    } else if (e.target.id === "v1-diag-zoom-out") {
+      diag.scale = Math.max(0.5, Number((diag.scale - 0.25).toFixed(2)));
+      applyTransform();
+    } else if (e.target.id === "v1-diag-zoom-reset") {
+      resetTransform();
+    } else if (e.target.id === "v1-diag-prev" && diag.docId && diag.page > 1) {
+      openDiagram(diag.docId, diag.fileName, diag.page - 1, false, { fullscreen: diag.hdModal, mode: diag.mode });
+    } else if (e.target.id === "v1-diag-next" && diag.docId) {
+      if (!diag.pageCount || diag.page < diag.pageCount) {
+        openDiagram(diag.docId, diag.fileName, diag.page + 1, false, { fullscreen: diag.hdModal, mode: diag.mode });
+      }
+    }
+  });
+
+  const pageInpEl = document.getElementById("v1-diag-page-input");
+  if (pageInpEl) {
+    pageInpEl.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || !diag.docId) return;
+      const target = Math.max(1, Number(pageInpEl.value) || 1);
+      const bounded = diag.pageCount > 0 ? Math.min(diag.pageCount, target) : target;
+      openDiagram(diag.docId, diag.fileName, bounded, false, { fullscreen: diag.hdModal, mode: diag.mode });
+    });
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && diag.hdModal) {
+      setHdModalState(false);
+    }
+  });
+
+  // Mouse wheel direct zoom + left-button drag pan + double-click reset
+  const stage = document.getElementById("v1-diag-stage");
+  if (stage) {
+    stage.addEventListener(
+      "wheel",
+      (e) => {
+        if (!diag.blobUrl) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+        diag.scale = Math.min(4, Math.max(0.5, Number((diag.scale * factor).toFixed(3))));
+        applyTransform();
+      },
+      { passive: false }
+    );
+    stage.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || !diag.blobUrl) return;
+      e.preventDefault();
+      diag.dragging = true;
+      diag.sx = e.clientX;
+      diag.sy = e.clientY;
+      diag.ox = diag.panX;
+      diag.oy = diag.panY;
+      applyTransform();
+    });
+    stage.addEventListener("dblclick", resetTransform);
+  }
+  window.addEventListener("mousemove", (e) => {
+    if (!diag.dragging) return;
+    diag.panX = diag.ox + (e.clientX - diag.sx);
+    diag.panY = diag.oy + (e.clientY - diag.sy);
+    applyTransform();
+  });
+  window.addEventListener("mouseup", () => {
+    if (!diag.dragging) return;
+    diag.dragging = false;
+    applyTransform();
+  });
+})();
+
+
+// ==================== Encrypted Evaluation Flywheel Tab ====================
+async function loadEvalFlywheel() {
+  const wrap = document.getElementById("flywheel-table-wrap");
+  const errEl = document.getElementById("flywheel-err");
+  const splitSel = document.getElementById("flywheel-split-select");
+  if (!wrap) return;
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  const split = splitSel ? splitSel.value : "regression";
+  wrap.innerHTML = `<div style="color:var(--muted);padding:20px;text-align:center;">正在查询加密评测库...</div>`;
+  try {
+    const resp = await apiFetch(`/eval/cases?dataset_split=${encodeURIComponent(split)}`);
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      throw new Error(j?.error?.message || `加载评测库失败（HTTP ${resp.status}）`);
+    }
+    const data = await resp.json();
+    const items = data.items || [];
+    const isSecAdmin = state.user?.role === "sec_admin";
+    const rows = items
+      .map((c) => {
+        const qText = c.question_plain || "[L3 AES-256-GCM 密文保护 · 仅元数据可见]";
+        const pages = Array.isArray(c.expected_pages) && c.expected_pages.length ? c.expected_pages.join(", ") : "-";
+        const actionHtml =
+          isSecAdmin && c.review_status === "pending"
+            ? `<button type="button" class="btn-primary v1-tbtn" data-eval-review-id="${escapeHtml(c.case_id)}" data-eval-decision="approved">通过</button>
+               <button type="button" class="btn-ghost v1-tbtn" data-eval-review-id="${escapeHtml(c.case_id)}" data-eval-decision="rejected">驳回</button>`
+            : `<span style="color:var(--muted);font-size:12px;">${isSecAdmin ? "已处理" : "仅 sec_admin 可审"}</span>`;
+        return `<tr>
+          <td><code>${escapeHtml(c.case_id)}</code></td>
+          <td>${sensitivityBadge(c.sensitivity)}</td>
+          <td><span class="badge">${escapeHtml(c.review_status)}</span></td>
+          <td>${escapeHtml(qText)}</td>
+          <td><code>${escapeHtml(pages)}</code></td>
+          <td><code>${escapeHtml(c.content_reviewed_by || "-")}</code></td>
+          <td>${actionHtml}</td>
+        </tr>`;
+      })
+      .join("");
+    wrap.innerHTML = `<table class="data-table">
+      <thead><tr><th>样本编号</th><th>密级</th><th>审核状态</th><th>问题内容 / 加密态</th><th>期望页码</th><th>内容复核人</th><th>元数据审核</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">当前分层（${escapeHtml(split)}）暂无评测样本。</td></tr>`}</tbody>
+    </table>`;
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message || String(err);
+      errEl.classList.remove("hidden");
+    }
+    wrap.innerHTML = "";
+  }
+}
+
+document.addEventListener("click", async (e) => {
+  if (e.target.id === "refresh-flywheel-btn") {
+    loadEvalFlywheel();
+    return;
+  }
+  const revBtn = e.target.closest("[data-eval-review-id]");
+  if (revBtn) {
+    const caseId = revBtn.dataset.evalReviewId;
+    const decision = revBtn.dataset.evalDecision;
+    const resp = await apiFetch(`/eval/cases/${encodeURIComponent(caseId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ decision, review_note: `主控制台审核：${decision}` }),
+    });
+    if (resp.ok) {
+      showToast(`评测样本已${decision === "approved" ? "通过" : "驳回"}`);
+      loadEvalFlywheel();
+    } else {
+      const j = await resp.json().catch(() => ({}));
+      showToast(j?.error?.message || "审核操作失败", "err");
+    }
+  }
+});
+
+document.addEventListener("change", (e) => {
+  if (e.target.id === "flywheel-split-select") loadEvalFlywheel();
+});

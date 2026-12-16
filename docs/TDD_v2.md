@@ -285,3 +285,15 @@ pnpm exec playwright test              # 7 类角色全链路 E2E 门禁
 | **P1 飞轮** | `app/api/routes_eval.py`、`eval/dedup.py`、`eval/paired_non_inferiority.py` | 反馈转 `regression`、`holdout` 去重录入、10,000 次 Paired Bootstrap 非劣效检验 |
 | **P1 前端** | `frontend/`、`deploy/nginx.conf`、`app/main.py` | Vue 3 + TS + `pnpm` 工程、原图缩放水印抽屉 MVP、严格 CSP + `X-Real-IP`、Playwright E2E |
 | **安全测试** | `tests/test_v2_preview_security.py`、`tests/test_v2_normalizer_and_eval.py` | **28 条表驱动权限矩阵（7 角色 × 4 密级）+ ≥ 12 条专项行为渗透（合计 ≥ 40 条）**、去噪/警示免疫与 `eval_cases` 零明文泄漏单测 |
+
+
+---
+
+## 9. V2.0.0 实机联调与交付对齐补充（`rev 2.2.1`）
+
+- **统一前端收口**：原图预览面板、300 DPI 真像素全屏高清弹窗、手册库「📖 阅览原图」入口及按角色控制的「评测飞轮」面板均已直接集成至 `app/web/` 统一单端口主页，移除独立 `/v2/` 静态挂载以降低双套前端维护成本。
+- **示意图精准裁剪（`mode=diagram`）**：[app/preview/renderer.py](../app/preview/renderer.py) 新增 `detect_diagram_bboxes()`（基于 `pdfplumber` 位图/矢量图元聚类 + 12pt 留白），并在 `preview_renderer/main.py` 与 `app/api/routes_preview.py` 透传 `X-Diagram-Count` / `X-Render-Mode` 响应头；WebP 默认编码质量提升至 `94`（[app/preview/watermark.py](../app/preview/watermark.py)），前端采用真实像素宽度重绘替代 `CSS transform: scale()` 彻底消除放大模糊。
+- **实机安全修复**：
+  1. `OutboundGuard.from_settings()` 默认并入单段内部容器名 `preview-renderer`，兼容 V1 升级的 `.env`；
+  2. `bootstrap_schema_and_partitions()` 补全 `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw`；
+  3. `record_preview_success()` 调整为「先写防篡改审计日志取 `audit_id`，再一次性 `INSERT` 进 `preview_watermarks`」，全程零 `UPDATE`，严格维持 `preview_watermarks` 的 Append-Only 权限模型。

@@ -8,14 +8,17 @@ from fastapi import Depends, Request
 
 from app.core.auth import AuthError, JWTManager, UserContext, assert_password_changed
 from app.core.config import Settings, UserRole
+from app.core.security import resolve_trusted_client_ip
 from app.storage.postgres import PostgresRepository
 
 
 def get_client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Extract trusted client IP: only trust Nginx-overwritten X-Real-IP from TRUSTED_PROXY_IPS."""
+    peer_ip = request.client.host if request.client else "unknown"
+    state = getattr(getattr(request, "app", None), "state", None)
+    settings: Optional[Settings] = getattr(state, "settings", None) if state is not None else None
+    trusted = settings.trusted_proxy_ip_set if settings is not None else {"127.0.0.1", "::1"}
+    return resolve_trusted_client_ip(peer_ip, dict(request.headers), trusted)
 
 
 def get_settings_dep(request: Request) -> Settings:

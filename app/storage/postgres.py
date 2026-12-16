@@ -82,12 +82,26 @@ class PostgresRepository:
 
         schema_path = pathlib.Path(__file__).with_name("schema.sql")
         schema_sql = schema_path.read_text(encoding="utf-8")
+        v2_mig_path = pathlib.Path(__file__).parent / "migrations" / "v2_0_schema.sql"
+        v2_mig_sql = v2_mig_path.read_text(encoding="utf-8") if v2_mig_path.is_file() else ""
 
         async with await psycopg.AsyncConnection.connect(
             self.settings.postgres_owner_dsn, autocommit=True
         ) as conn:
             async with conn.cursor() as cur:
                 await cur.execute(schema_sql)
+                if v2_mig_sql:
+                    await cur.execute(v2_mig_sql)
+                if self.settings.app_env.lower() == "production":
+                    await cur.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+                    await cur.execute(
+                        """
+                        ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN (
+                            'guest_viewer', 'field_engineer', 'rd_engineer',
+                            'doc_admin', 'sys_admin', 'sec_admin', 'auditor'
+                        ))
+                        """
+                    )
                 # Ensure monthly partitions exist for previous, current, and next 3 months
                 now = datetime.now(timezone.utc)
                 for offset in range(-1, 4):
@@ -113,8 +127,13 @@ class PostgresRepository:
                         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
                             GRANT USAGE ON SCHEMA public TO app_rw;
                             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
+                            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw;
                             REVOKE UPDATE, DELETE, TRUNCATE ON TABLE admin_audit_logs FROM app_rw;
                             GRANT SELECT, INSERT ON TABLE admin_audit_logs TO app_rw;
+                            IF to_regclass('public.preview_watermarks') IS NOT NULL THEN
+                                REVOKE UPDATE, DELETE, TRUNCATE ON TABLE preview_watermarks FROM app_rw;
+                                GRANT SELECT, INSERT ON TABLE preview_watermarks TO app_rw;
+                            END IF;
                         END IF;
                     END
                     $$;
@@ -123,6 +142,16 @@ class PostgresRepository:
         if self.settings.allow_seed_demo_users:
             await self.seed_demo_accounts_and_models()
         await self.ensure_default_departments()
+
+    async def has_active_super_admin(self) -> bool:
+        """Return True if any active super_admin account exists (forbidden in production)."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM users WHERE role = 'super_admin' AND is_active = TRUE LIMIT 1"
+                )
+                return (await cur.fetchone()) is not None
 
     async def ensure_default_departments(self) -> None:
         """Seed standard electrical-enterprise departments & backfill any existing user/doc dept codes."""
@@ -1304,3 +1333,319 @@ class PostgresRepository:
                 )
             await conn.commit()
         return trace_id, created_at
+
+    # ==========================================================================
+    # V2.0 Document Preview: Auth Lookup, Atomic Rate Limiting & Watermark Trace
+    # ==========================================================================
+
+    async def get_document_for_preview(self, user: UserContext, doc_id: str) -> Optional[Dict[str, Any]]:
+        """Verify real-time PG permission for previewing a ready or superseded document."""
+        if user.role == UserRole.AUDITOR:
+            return None
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT d.doc_id, d.doc_family_id, d.file_name, d.file_path, d.page_count,
+                           d.status, d.is_active, d.page_label_map, d.diagram_pages,
+                           f.sensitivity, f.allowed_departments, f.auth_version,
+                           (
+                               SELECT d2.doc_id FROM documents d2
+                               WHERE d2.doc_family_id = d.doc_family_id AND d2.is_active = TRUE
+                               LIMIT 1
+                           ) AS active_doc_id
+                    FROM documents d
+                    JOIN document_families f ON f.doc_family_id = d.doc_family_id
+                    WHERE d.doc_id = %s AND d.status IN ('ready', 'superseded')
+                    """,
+                    (doc_id,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                await cur.execute(
+                    """
+                    SELECT 1 FROM user_document_grants
+                    WHERE user_id = %s AND doc_family_id = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    LIMIT 1
+                    """,
+                    (user.user_id, row["doc_family_id"]),
+                )
+                has_grant = (await cur.fetchone()) is not None
+
+        from app.preview.service import can_role_preview_sensitivity
+
+        sens = SensitivityLevel(row["sensitivity"])
+        allowed_depts = set(row.get("allowed_departments") or [])
+        user_depts = {user.department} | set(user.managed_departments)
+        same_dept = bool(allowed_depts & user_depts)
+        if user.role == UserRole.SUPER_ADMIN:
+            return dict(row)
+        if not can_role_preview_sensitivity(
+            user.role, sens, same_dept=same_dept, has_explicit_grant=has_grant
+        ):
+            return None
+        return dict(row)
+
+    async def precheck_preview_page_quota(
+        self,
+        *,
+        user_id: str,
+        doc_id: str,
+        pdf_page_index: int,
+        sensitivity: SensitivityLevel,
+        settings: Settings,
+    ) -> Optional[Tuple[str, str]]:
+        """Read-only sliding-window precheck before issuing a new page preview token."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT 1 FROM preview_rate_events
+                    WHERE user_id = %s AND doc_id = %s AND pdf_page_index = %s
+                      AND event_type = 'page' AND created_at >= NOW() - INTERVAL '1 hour'
+                    LIMIT 1
+                    """,
+                    (user_id, doc_id, pdf_page_index),
+                )
+                already_seen_1h = (await cur.fetchone()) is not None
+                if not already_seen_1h:
+                    await cur.execute(
+                        """
+                        SELECT COUNT(DISTINCT (doc_id, pdf_page_index)) AS cnt
+                        FROM preview_rate_events
+                        WHERE user_id = %s AND event_type = 'page'
+                          AND created_at >= NOW() - INTERVAL '1 hour'
+                        """,
+                        (user_id,),
+                    )
+                    if int((await cur.fetchone())["cnt"]) >= settings.preview_hourly_page_limit:
+                        return ("PREVIEW_HOURLY_LIMIT", "已达每小时预览页数上限（30 页/小时），请稍后再试。")
+
+                daily_limit: Optional[int] = None
+                if sensitivity == SensitivityLevel.L2_INTERNAL:
+                    daily_limit = settings.preview_l2_daily_page_limit
+                elif sensitivity == SensitivityLevel.L3_CONFIDENTIAL:
+                    daily_limit = settings.preview_high_sens_daily_page_limit
+                elif sensitivity == SensitivityLevel.L4_RESTRICTED:
+                    daily_limit = (
+                        settings.preview_high_sens_daily_page_limit
+                        if settings.enable_blind_watermark
+                        else settings.preview_l4_degraded_daily_page_limit
+                    )
+                if daily_limit is not None:
+                    await cur.execute(
+                        """
+                        SELECT COUNT(DISTINCT pdf_page_index) AS cnt
+                        FROM preview_rate_events
+                        WHERE user_id = %s AND doc_id = %s AND event_type = 'page'
+                          AND created_at >= NOW() - INTERVAL '24 hours'
+                        """,
+                        (user_id, doc_id),
+                    )
+                    cnt_24h = int((await cur.fetchone())["cnt"])
+                    await cur.execute(
+                        """
+                        SELECT 1 FROM preview_rate_events
+                        WHERE user_id = %s AND doc_id = %s AND pdf_page_index = %s
+                          AND event_type = 'page' AND created_at >= NOW() - INTERVAL '24 hours'
+                        LIMIT 1
+                        """,
+                        (user_id, doc_id, pdf_page_index),
+                    )
+                    seen_24h = (await cur.fetchone()) is not None
+                    if not seen_24h and cnt_24h >= daily_limit:
+                        return ("PREVIEW_DAILY_LIMIT", f"已达该密级文档单日预览页数上限（{daily_limit} 页/日）。")
+        return None
+
+    async def acquire_tile_quota_atomic(
+        self,
+        *,
+        user_id: str,
+        doc_id: str,
+        pdf_page_index: int,
+        tile_key: str,
+        sensitivity: SensitivityLevel,
+        total_300dpi_tiles: int,
+        settings: Settings,
+    ) -> Optional[int]:
+        """Short advisory-locked transaction: already-fetched tile_key passes free; else check & insert."""
+        from app.core.auth import AuthError
+
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('preview_rate:' || %s))",
+                    (user_id,),
+                )
+                # 1. If this exact (dpi, tile_x, tile_y) was already fetched in the window, pass free!
+                await cur.execute(
+                    """
+                    SELECT 1 FROM preview_rate_events
+                    WHERE user_id = %s AND doc_id = %s AND pdf_page_index = %s
+                      AND event_type = 'tile' AND tile_key = %s
+                      AND created_at >= NOW() - INTERVAL '1 hour'
+                    LIMIT 1
+                    """,
+                    (user_id, doc_id, pdf_page_index, tile_key),
+                )
+                if await cur.fetchone():
+                    await conn.commit()
+                    return None
+
+                # 2. Check hourly unique tile limit (all sensitivities <= 16)
+                await cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT tile_key) AS cnt
+                    FROM preview_rate_events
+                    WHERE user_id = %s AND doc_id = %s AND pdf_page_index = %s
+                      AND event_type = 'tile' AND created_at >= NOW() - INTERVAL '1 hour'
+                    """,
+                    (user_id, doc_id, pdf_page_index),
+                )
+                if int((await cur.fetchone())["cnt"]) >= settings.preview_hourly_tile_limit:
+                    await conn.rollback()
+                    raise AuthError("单页高倍率放大瓦片已达每小时上限（16 块）。", 429, "PREVIEW_TILE_LIMIT")
+
+                # 3. L3/L4 24h area-based tile cap (<= 40% of 300 DPI grid tiles & <= 20 hard cap)
+                if sensitivity in (SensitivityLevel.L3_CONFIDENTIAL, SensitivityLevel.L4_RESTRICTED):
+                    max_24h = min(
+                        settings.preview_high_sens_daily_tile_cap,
+                        max(1, int(total_300dpi_tiles * settings.preview_high_sens_daily_tile_ratio)),
+                    )
+                    await cur.execute(
+                        """
+                        SELECT COUNT(DISTINCT tile_key) AS cnt
+                        FROM preview_rate_events
+                        WHERE user_id = %s AND doc_id = %s AND pdf_page_index = %s
+                          AND event_type = 'tile' AND created_at >= NOW() - INTERVAL '24 hours'
+                        """,
+                        (user_id, doc_id, pdf_page_index),
+                    )
+                    if int((await cur.fetchone())["cnt"]) >= max_24h:
+                        await conn.rollback()
+                        raise AuthError(
+                            f"高密文档单页 24 小时高倍瓦片已达上限（{max_24h} 块）。",
+                            429,
+                            "PREVIEW_DAILY_TILE_LIMIT",
+                        )
+
+                await cur.execute(
+                    """
+                    INSERT INTO preview_rate_events (user_id, doc_id, pdf_page_index, event_type, tile_key)
+                    VALUES (%s, %s, %s, 'tile', %s)
+                    RETURNING event_id
+                    """,
+                    (user_id, doc_id, pdf_page_index, tile_key),
+                )
+                event_id = int((await cur.fetchone())["event_id"])
+            await conn.commit()
+        return event_id
+
+    async def refund_preview_rate_event(self, event_id: int) -> None:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM preview_rate_events WHERE event_id = %s", (event_id,))
+            await conn.commit()
+
+    async def record_preview_success(
+        self,
+        *,
+        user_id: str,
+        username: str,
+        role: str,
+        client_ip: str,
+        doc_id: str,
+        pdf_page_index: int,
+        watermark_id: str,
+        sensitivity: SensitivityLevel,
+        settings: Settings,
+    ) -> None:
+        """Record page event & L3/L4 watermark traceability strictly AFTER render succeeds."""
+        assert self.pool is not None
+        need_anomaly = False
+        need_wm_insert = False
+        if sensitivity in (SensitivityLevel.L3_CONFIDENTIAL, SensitivityLevel.L4_RESTRICTED):
+            async with self.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT 1 FROM preview_watermarks WHERE watermark_id = %s",
+                        (watermark_id,),
+                    )
+                    need_wm_insert = (await cur.fetchone()) is None
+
+        wm_audit_id: Optional[str] = None
+        if need_wm_insert:
+            wm_audit_id = await self.append_audit_log(
+                actor_user_id=user_id,
+                actor_role=role,
+                action="DOCUMENT_PAGE_PREVIEWED",
+                target_type="document_page",
+                target_id=f"{doc_id}:p{pdf_page_index}",
+                after_state={"watermark_id": watermark_id, "sensitivity": sensitivity.value},
+                client_ip=client_ip,
+            )
+
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('preview_rate:' || %s))",
+                    (user_id,),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO preview_rate_events (user_id, doc_id, pdf_page_index, event_type, tile_key)
+                    VALUES (%s, %s, %s, 'page', '')
+                    """,
+                    (user_id, doc_id, pdf_page_index),
+                )
+                await cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT pdf_page_index) AS cnt
+                    FROM preview_rate_events
+                    WHERE user_id = %s AND doc_id = %s AND event_type = 'page'
+                      AND created_at >= NOW() - INTERVAL '2 minutes'
+                    """,
+                    (user_id, doc_id),
+                )
+                if int((await cur.fetchone())["cnt"]) >= settings.preview_anomaly_2min_pages:
+                    need_anomaly = True
+
+                if need_wm_insert:
+                    await cur.execute(
+                        """
+                        INSERT INTO preview_watermarks (
+                            watermark_id, user_id, username, client_ip, doc_id, pdf_page_index, audit_id
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (watermark_id) DO NOTHING
+                        """,
+                        (watermark_id, user_id, username, client_ip, doc_id, pdf_page_index, wm_audit_id),
+                    )
+            await conn.commit()
+
+        if need_anomaly:
+            await self.append_audit_log(
+                actor_user_id=user_id,
+                actor_role=role,
+                action="PREVIEW_RATE_ANOMALY",
+                target_type="document",
+                target_id=doc_id,
+                after_state={"pdf_page_index": pdf_page_index, "window": "2m"},
+                client_ip=client_ip,
+            )
+
+    async def lookup_preview_watermark(self, watermark_id: str) -> Optional[Dict[str, Any]]:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT * FROM preview_watermarks WHERE watermark_id = %s",
+                    (watermark_id,),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None

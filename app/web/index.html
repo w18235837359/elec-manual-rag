@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ElecManual RAG · 企业内网电气设备说明书智能检索平台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261214j" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261216v5" />
 </head>
 <body>
   <!-- Split Enterprise Login Overlay (HttpOnly Cookie Auth — Zero localStorage Tokens) -->
@@ -190,6 +190,7 @@
           <button class="tab" data-tab="docs" id="tab-btn-docs">手册库</button>
           <button class="tab" data-tab="models" id="tab-btn-models">型号词典</button>
           <button class="tab" data-tab="traces" id="tab-btn-traces">Trace 透视</button>
+          <button class="tab hidden" data-tab="flywheel" id="tab-btn-flywheel">评测飞轮</button>
           <button class="tab hidden" data-tab="users" id="tab-btn-users">三员治理</button>
           <button class="tab hidden" data-tab="audit" id="tab-btn-audit">防篡改审计</button>
         </nav>
@@ -253,12 +254,49 @@
         <aside class="inspector">
           <div class="inspector-tabs">
             <button class="insp-tab active" data-insp="citations">原文切片溯源</button>
+            <button class="insp-tab" data-insp="diagram">接线示意图</button>
             <button class="insp-tab" data-insp="trace">Trace 耗时透视</button>
           </div>
           <div id="inspector-citations" class="inspector-body">
             <div style="color:var(--muted);font-size:12.5px;text-align:center;margin-top:40px;">
               发起提问后，此处将展示带相关性进度条、章节路径与精确页码的原版手册切片。
             </div>
+          </div>
+          <div id="inspector-diagram" class="inspector-body hidden v1-diagram-pane">
+            <div class="v1-diag-head">
+              <span id="v1-diag-title" class="v1-diag-title">未加载示意图</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+                <button type="button" class="btn-primary v1-tbtn" id="v1-diag-open-hd">🔍 查看高清原图</button>
+                <span id="v1-diag-page" class="badge badge-l2">P.--</span>
+              </span>
+            </div>
+            <div class="v1-diag-tools">
+              <div id="v1-diag-mode-btns" class="v1-diag-grp">
+                <button type="button" class="btn-ghost v1-tbtn active" id="v1-diag-btn-crop">仅看示意图</button>
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-btn-full">整页原图</button>
+              </div>
+              <div class="v1-diag-grp">
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-zoom-out" title="缩小">－</button>
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-zoom-reset" title="点击复位">100%</button>
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-zoom-in" title="放大">＋</button>
+              </div>
+              <div class="v1-diag-grp">
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-prev" title="上一页">◀</button>
+                <input type="number" id="v1-diag-page-input" min="1" value="1" title="输入页码后回车跳转" style="width:52px;padding:2px 4px;font-size:11.5px;text-align:center;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);" />
+                <button type="button" class="btn-ghost v1-tbtn" id="v1-diag-next" title="下一页">▶</button>
+              </div>
+            </div>
+            <div id="v1-diag-err" class="error-box hidden" style="margin:6px 0;"></div>
+            <div id="v1-diag-stage" class="v1-diag-stage">
+              <div id="v1-diag-empty" style="color:var(--muted);font-size:12.5px;text-align:center;padding:30px 14px;">
+                提问或点击「原文切片溯源」中的「查看接线图」，此处将自动裁剪展示对应页接线示意图。<br/>
+                <span style="font-size:11.5px;opacity:0.85;">支持鼠标滚轮直接缩放 · 左键按住拖拉 · 双击复位</span>
+              </div>
+              <div id="v1-diag-layer" class="v1-diag-layer hidden">
+                <img id="v1-diag-img" alt="原版接线示意图" draggable="false" />
+              </div>
+            </div>
+            <div id="v1-diag-foot" class="v1-diag-foot">滚轮缩放 · 左键拖拉 · 双击复位</div>
           </div>
           <div id="inspector-trace" class="inspector-body hidden">
             <div style="color:var(--muted);font-size:12.5px;text-align:center;margin-top:40px;">
@@ -507,9 +545,32 @@
         </div>
       </div>
     </main>
+
+    <!-- Tab 7: Encrypted Evaluation Flywheel (doc_admin / sec_admin / auditor) -->
+    <main id="tab-flywheel" class="tab-panel">
+      <div class="panel-container">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>🔄 数据飞轮与加密评测库（PG eval_cases）</h3>
+              <p class="subtitle" style="margin:4px 0 0;">严禁收录 L4 绝密样本 · L3 采用 AES-256-GCM 密文存储 · 回归集与冻结验收集自动双向防泄漏去重</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="flywheel-split-select" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);font-size:12.5px;">
+                <option value="regression">回归调优集（regression）</option>
+                <option value="holdout">冻结验收集（holdout）</option>
+              </select>
+              <button id="refresh-flywheel-btn" class="btn-ghost">↻ 刷新</button>
+            </div>
+          </div>
+          <div id="flywheel-err" class="error-box hidden" style="margin-bottom:10px;"></div>
+          <div id="flywheel-table-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </main>
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/app.js?v=20261215c"></script>
+  <script src="/static/app.js?v=20261216v5"></script>
 </body>
 </html>

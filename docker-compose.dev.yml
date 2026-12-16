@@ -9,10 +9,17 @@ services:
   rag-app:
     volumes:
       - ./app:/opt/elec-manual-rag/app:ro
+      - ./eval:/opt/elec-manual-rag/eval:ro
     environment:
       HF_HUB_OFFLINE: "0"
       TRANSFORMERS_OFFLINE: "0"
       COOKIE_SECURE: "false"
+
+  preview-renderer:
+    image: elec-manual-rag-rag-app
+    volumes:
+      - ./app:/opt/elec-manual-rag/app:ro
+      - ./preview_renderer:/opt/elec-manual-rag/preview_renderer:ro
 
   rag-worker:
     volumes:

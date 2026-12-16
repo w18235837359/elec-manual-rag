@@ -132,13 +132,17 @@ class Settings(BaseSettings):
     trace_enc_keys: str = Field(
         default="v1:DEV_ONLY_REPLACE_WITH_STRONG_FIELD_ENCRYPTION_SECRET_2026"
     )
+    preview_token_secret_keys: str = Field(
+        default="pk1:DEV_ONLY_REPLACE_WITH_SEPARATE_PREVIEW_TOKEN_SECRET_2026"
+    )
+    trusted_proxy_ips: str = Field(default="127.0.0.1,::1")
     allow_seed_demo_users: bool = Field(default=True)
 
     # Offline & Outbound Guard
     hf_hub_offline: int = Field(default=1)
     transformers_offline: int = Field(default=1)
     outbound_allowed_hosts: str = Field(
-        default="qdrant,postgres,model-service,sglang,localhost,127.0.0.1,host.docker.internal"
+        default="qdrant,postgres,model-service,preview-renderer,sglang,localhost,127.0.0.1,host.docker.internal"
     )
     allow_host_docker_internal: bool = Field(default=True)
 
@@ -208,15 +212,44 @@ class Settings(BaseSettings):
     trace_hot_retention_days: int = Field(default=90)
     tombstone_purge_days: int = Field(default=180)
 
+    # V2.0 Original PDF Page Preview, Watermark & Rate Limits
+    preview_renderer_url: str = Field(default="http://preview-renderer:8200")
+    preview_token_ttl_sec: int = Field(default=30)
+    preview_token_renew_grace_sec: int = Field(default=10)
+    preview_max_pending: int = Field(default=12)
+    preview_render_timeout_sec: float = Field(default=10.0)
+    preview_max_megapixels: float = Field(default=25.0)
+    enable_blind_watermark: bool = Field(default=True)
+    preview_hourly_page_limit: int = Field(default=30)
+    preview_l2_daily_page_limit: int = Field(default=100)
+    preview_high_sens_daily_page_limit: int = Field(default=20)
+    preview_l4_degraded_daily_page_limit: int = Field(default=10)
+    preview_hourly_tile_limit: int = Field(default=16)
+    preview_high_sens_daily_tile_ratio: float = Field(default=0.40)
+    preview_high_sens_daily_tile_cap: int = Field(default=20)
+    preview_anomaly_2min_pages: int = Field(default=15)
+    preview_lru_max_pages: int = Field(default=64)
+    preview_lru_max_bytes: int = Field(default=268_435_456)  # 256 MB
+    preview_lru_ttl_sec: int = Field(default=300)
+
     @model_validator(mode="after")
     def validate_security_and_budgets(self) -> "Settings":
         # 1. Single fixed JWT algorithm HS256
         if self.jwt_algorithm != "HS256":
             raise ValueError("JWT_ALGORITHM must be locked to 'HS256'.")
 
-        # 2. Validate key maps eagerly
-        parse_versioned_secrets(self.jwt_secret_keys)
+        # 2. Validate key maps eagerly & enforce key separation between login JWT and preview tokens
+        jwt_map = parse_versioned_secrets(self.jwt_secret_keys)
         parse_versioned_secrets(self.trace_enc_keys)
+        preview_map = parse_versioned_secrets(self.preview_token_secret_keys)
+        if set(jwt_map.values()) & set(preview_map.values()):
+            raise ValueError(
+                "PREVIEW_TOKEN_SECRET_KEYS must be strictly independent from JWT_SECRET_KEYS."
+            )
+
+        # 2b. Production hardening: forbid demo seeding in production
+        if self.app_env.lower() == "production" and self.allow_seed_demo_users:
+            raise ValueError("ALLOW_SEED_DEMO_USERS must be False when APP_ENV=production.")
 
         # 3. Hard context budget validation: prompt + safety + output <= context_length
         total_budget = (
@@ -283,6 +316,14 @@ class Settings(BaseSettings):
     @property
     def enc_keys_map(self) -> Dict[str, str]:
         return parse_versioned_secrets(self.trace_enc_keys)
+
+    @property
+    def preview_keys_map(self) -> Dict[str, str]:
+        return parse_versioned_secrets(self.preview_token_secret_keys)
+
+    @property
+    def trusted_proxy_ip_set(self) -> Set[str]:
+        return {ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()}
 
 
 @lru_cache(maxsize=1)

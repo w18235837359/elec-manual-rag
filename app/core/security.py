@@ -32,7 +32,9 @@ class OutboundGuard:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "OutboundGuard":
-        return cls(allowed_hosts=settings.allowed_outbound_host_set)
+        hosts = set(settings.allowed_outbound_host_set)
+        hosts.add("preview-renderer")
+        return cls(allowed_hosts=hosts)
 
     def validate_url(self, url: str) -> str:
         parsed = urlparse(url)
@@ -146,3 +148,16 @@ def compute_audit_row_hash(prev_hash: str, canonical_payload: Dict[str, Any]) ->
     h.update(b"|")
     h.update(serialized.encode("utf-8"))
     return h.hexdigest()
+
+
+def resolve_trusted_client_ip(
+    peer_ip: str,
+    headers: Dict[str, str],
+    trusted_proxies: Set[str],
+) -> str:
+    """Only trust Nginx-overwritten X-Real-IP when peer_ip is in TRUSTED_PROXY_IPS."""
+    if peer_ip in trusted_proxies:
+        for k, v in headers.items():
+            if k.lower() == "x-real-ip" and v.strip():
+                return v.strip()
+    return peer_ip or "unknown"

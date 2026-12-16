@@ -24,9 +24,11 @@ dependencies = [
     # Storage (Apache-2.0 / LGPL-3.0 dynamic)
     "psycopg[binary,pool]>=3.2.0,<4.0.0",
     "qdrant-client>=1.12.0,<2.0.0",
-    # License-Safe PDF Parsing (MIT / Apache-2.0 / BSD — ZERO AGPL)
+    # License-Safe PDF Parsing & Preview Rendering (MIT / Apache-2.0 / BSD — ZERO AGPL)
     "pdfplumber>=0.11.4",
     "pypdfium2>=4.30.0",
+    "Pillow>=10.4.0",
+    "numpy>=1.26.0",
     # Observability (Apache-2.0)
     "prometheus-client>=0.21.0",
 ]
@@ -52,4 +54,4 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 
 [tool.setuptools.packages.find]
-include = ["app*", "model_service*", "eval*"]
+include = ["app*", "model_service*", "preview_renderer*", "eval*"]

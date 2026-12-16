@@ -10,13 +10,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import routes_admin, routes_auth, routes_chat, routes_docs, routes_users
+from app.api import routes_admin, routes_auth, routes_chat, routes_docs, routes_eval, routes_preview, routes_users
 from app.core.auth import AuthError, JWTManager, LoginRateLimiter
 from app.core.config import get_settings
 from app.core.metrics import SECURITY_BLOCKS_TOTAL, configure_logging
 from app.core.security import FieldCipher, OutboundGuard, OutboundSecurityError
 from app.generation.llm_client import LocalLLMClient
 from app.generation.orchestrator import RagOrchestrator
+from app.preview.service import PreviewBaseImageLRU, PreviewRendererClient, PreviewTokenManager
 from app.retrieval.hybrid_retriever import HybridRetriever
 from app.retrieval.model_client import ModelServiceClient
 from app.storage.postgres import PostgresRepository
@@ -44,6 +45,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Schema owner bootstrap skipped or deferred (expected if app_rw only): %s", exc)
 
+    if settings.app_env.lower() == "production" and await pg.has_active_super_admin():
+        await pg.close()
+        raise RuntimeError(
+            "FATAL: Active super_admin account detected while APP_ENV=production. "
+            "Three-officer separation prohibits super_admin in production."
+        )
+
     await qdrant.open()
     await qdrant.ensure_collection_and_alias(settings.qdrant_prod_alias)
     await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias)
@@ -62,10 +70,19 @@ async def lifespan(app: FastAPI):
     app.state.llm = llm
     app.state.retriever = retriever
     app.state.orchestrator = orchestrator
+    app.state.preview_token_mgr = PreviewTokenManager.from_settings(settings)
+    app.state.preview_lru = PreviewBaseImageLRU(
+        max_pages=settings.preview_lru_max_pages,
+        max_bytes=settings.preview_lru_max_bytes,
+        ttl_sec=settings.preview_lru_ttl_sec,
+    )
+    preview_client = PreviewRendererClient(settings, guard)
+    app.state.preview_client = preview_client
 
     logger.info("Elec-Manual RAG API started (profile=%s)", settings.hardware_profile)
     yield
 
+    await preview_client.close()
     await llm.close()
     await model_client.close()
     await qdrant.close()
@@ -103,10 +120,12 @@ API_PREFIX = "/api/v1"
 app.include_router(routes_auth.router, prefix=API_PREFIX)
 app.include_router(routes_users.router, prefix=API_PREFIX)
 app.include_router(routes_docs.router, prefix=API_PREFIX)
+app.include_router(routes_preview.router, prefix=API_PREFIX)
+app.include_router(routes_eval.router, prefix=API_PREFIX)
 app.include_router(routes_chat.router, prefix=API_PREFIX)
 app.include_router(routes_admin.router, prefix=API_PREFIX)
 
-# Serve zero-build modern Web UI on the same port 8000
+# Serve unified Web UI on the same port 8000
 if WEB_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
