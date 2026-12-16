@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ElecManual RAG · 企业内网电气设备说明书智能检索平台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261216v7" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261216v8" />
 </head>
 <body>
   <!-- Split Enterprise Login Overlay (HttpOnly Cookie Auth — Zero localStorage Tokens) -->
@@ -543,6 +543,20 @@
     <!-- Tab 6: Tamper-Evident Audit Logs (Auditor Only) -->
     <main id="tab-audit" class="tab-panel">
       <div class="panel-container">
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <h3>🔍 盲水印取证溯源（仅 auditor · 每次反查自动写入下方审计链）</h3>
+              <p class="subtitle" style="margin:4px 0 0;">输入从翻拍照片中提取的 16 位十六进制 watermark_id，反查对应查看账号、出口 IP、文档与物理页码。</p>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input id="wm-lookup-input" type="text" maxlength="32" placeholder="输入 16 位 watermark_id，例如 a1b2c3d4e5f60789" style="flex:1;min-width:240px;padding:8px 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font-family:monospace;" />
+            <button type="button" id="wm-lookup-btn" class="btn-primary">反查来源</button>
+          </div>
+          <div id="wm-lookup-result" style="margin-top:10px;"></div>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <h3>🔒 不可篡改管理员审计日志（只追加 · SHA-256 串行哈希链 · ≥180天留存）</h3>
@@ -578,6 +592,6 @@
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/app.js?v=20261216v7"></script>
+  <script src="/static/app.js?v=20261216v9"></script>
 </body>
 </html>

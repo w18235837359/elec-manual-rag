@@ -164,6 +164,7 @@ class QdrantHybridStore:
                         "brand": brand,
                         "applicable_models": chunk.get("applicable_models", []),
                         "chunk_type": chunk.get("chunk_type", "text"),
+                        "source_modality": chunk.get("source_modality", "native"),
                         "page_start": int(chunk["page_start"]),
                         "page_end": int(chunk["page_end"]),
                         "has_safety_warning": bool(chunk.get("has_safety_warning", False)),

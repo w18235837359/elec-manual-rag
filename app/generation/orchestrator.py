@@ -29,10 +29,12 @@ from app.generation.query_processor import QueryProcessor
 from app.generation.verifier import DeterministicVerifier
 from app.ingestion.model_matcher import ModelMatcher
 from app.ingestion.multimodal import (
+    VLM_CHAT_PHOTO_PROMPT,
     DisabledVlmProvider,
     NoopOcrProvider,
     build_ocr_provider,
     build_vlm_provider,
+    partition_chunks_for_rag,
     recognize_page_with_timeout_and_cache,
 )
 from app.ingestion.safety_extractor import SafetyWarningRecord, build_pinned_safety_warnings
@@ -88,32 +90,50 @@ class RagOrchestrator:
         self._guard = OutboundGuard.from_settings(settings)
 
     async def _analyze_chat_image(self, image_base64: str) -> Dict[str, Any]:
-        """Extract retrieval hints from an uploaded field photo via pluggable CPU OCR / offline VLM."""
+        """Extract retrieval hints via OCR + VLM hybrid (OCR locks exact codes, VLM understands layout)."""
         img_bytes = decode_and_validate_chat_image(image_base64)
         ocr = build_ocr_provider(self.settings, self._guard)
-        if not isinstance(ocr, NoopOcrProvider):
-            res = await recognize_page_with_timeout_and_cache(
-                ocr,
-                img_bytes,
-                confidence_threshold=self.settings.ocr_confidence_threshold,
-            )
-            if res.text:
-                return {
-                    "status": "ocr_ok",
-                    "engine": res.engine,
-                    "confidence": res.confidence,
-                    "extracted_hint": res.text[:500],
-                }
         vlm = build_vlm_provider(self.settings, self._guard)
+
+        ocr_text = ""
+        ocr_conf = 0.0
+        ocr_engine = ""
+        if not isinstance(ocr, NoopOcrProvider):
+            try:
+                res = await recognize_page_with_timeout_and_cache(
+                    ocr,
+                    img_bytes,
+                    confidence_threshold=self.settings.ocr_confidence_threshold,
+                )
+                if res.text:
+                    ocr_text = res.text[:350]
+                    ocr_conf = res.confidence
+                    ocr_engine = res.engine
+            except Exception as exc:
+                logger.warning("Chat image OCR step failed gracefully: %s", exc)
+
         if not isinstance(vlm, DisabledVlmProvider):
+            ctx_hint = (
+                f"现场故障排查实拍照片；OCR已精准识别出图中文字：{ocr_text}"
+                if ocr_text
+                else "现场故障排查实拍照片"
+            )
             try:
                 cap = await vlm.caption_diagram(
                     image_bytes=img_bytes,
                     doc_id="chat_upload",
                     pdf_page_index=1,
                     diagram_index=0,
-                    context_hint="现场故障排查实拍照片",
+                    context_hint=ctx_hint,
+                    prompt_override=VLM_CHAT_PHOTO_PROMPT,
                 )
+                if ocr_text:
+                    return {
+                        "status": "ocr_vlm_hybrid",
+                        "engine": f"{ocr_engine} + {cap.vlm_model}",
+                        "confidence": ocr_conf,
+                        "extracted_hint": f"{cap.caption_text}\n[OCR精确文字] {ocr_text}",
+                    }
                 return {
                     "status": "vlm_ok",
                     "engine": cap.vlm_model,
@@ -121,12 +141,28 @@ class RagOrchestrator:
                 }
             except Exception as exc:
                 logger.warning("Chat image VLM analysis failed gracefully: %s", exc)
+                if ocr_text:
+                    return {
+                        "status": "ocr_ok",
+                        "engine": ocr_engine,
+                        "confidence": ocr_conf,
+                        "extracted_hint": ocr_text,
+                    }
                 return {
                     "status": "vlm_error",
                     "engine": getattr(vlm, "model_name", "vlm"),
                     "extracted_hint": "",
                     "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
                 }
+
+        if ocr_text:
+            return {
+                "status": "ocr_ok",
+                "engine": ocr_engine,
+                "confidence": ocr_conf,
+                "extracted_hint": ocr_text,
+            }
+
         return {
             "status": "unconfigured",
             "engine": "none",
@@ -509,8 +545,13 @@ class RagOrchestrator:
         if pinned_warnings["expanded"] or pinned_warnings["collapsed"]:
             yield format_sse("safety_warning", pinned_warnings)
 
-        # Step 6: Emit structured citations (exact page numbers + snippets)
-        citations, context_blocks = format_citations_and_context(outcome.parents)
+        # Step 6: Emit structured citations (exact page numbers + snippets) & isolate retrieval-only diagram captions
+        gen_parents, _locate_only = partition_chunks_for_rag(outcome.parents)
+        citations, all_context_blocks = format_citations_and_context(outcome.parents)
+        if gen_parents:
+            _, context_blocks = format_citations_and_context(gen_parents)
+        else:
+            context_blocks = all_context_blocks[:1]
         yield format_sse("citations", {"citations": citations})
 
         # Step 7: Assemble hard-budgeted prompt (never exceeds LLM_CONTEXT_LENGTH!)

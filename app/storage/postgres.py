@@ -1713,3 +1713,47 @@ class PostgresRepository:
                 )
             await conn.commit()
         return caption_id
+
+
+    async def list_ready_diagram_captions(self, doc_id: str) -> List[Dict[str, Any]]:
+        """Fetch unindexed `ready` diagram captions along with document metadata for Qdrant upsert."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT c.caption_id, c.doc_id, c.pdf_page_index, c.diagram_index,
+                           c.caption_text, c.vlm_model, d.brand, d.device_models,
+                           (
+                               SELECT p.parent_id FROM parent_chunks p
+                               WHERE p.doc_id = c.doc_id
+                                 AND p.page_start <= c.pdf_page_index
+                                 AND p.page_end >= c.pdf_page_index
+                               ORDER BY p.parent_id ASC LIMIT 1
+                           ) AS linked_parent_id
+                    FROM diagram_captions c
+                    JOIN documents d ON d.doc_id = c.doc_id
+                    WHERE c.doc_id = %s AND c.status = 'ready'
+                    ORDER BY c.pdf_page_index ASC, c.diagram_index ASC
+                    """,
+                    (doc_id,),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def mark_diagram_captions_indexed(self, caption_ids: Sequence[str]) -> int:
+        if not caption_ids:
+            return 0
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE diagram_captions
+                    SET status = 'indexed', updated_at = NOW()
+                    WHERE caption_id = ANY(%s::TEXT[])
+                    """,
+                    (list(caption_ids),),
+                )
+                updated = cur.rowcount or 0
+            await conn.commit()
+        return updated

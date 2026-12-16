@@ -697,9 +697,41 @@ async function sendChat(queryText) {
   const listEl = document.getElementById("message-list");
   if (listEl.querySelector(".welcome-hero")) listEl.innerHTML = "";
 
+  const pendingImg = state.pendingChatImageBase64 || null;
+  if (typeof window.clearPendingChatImage === "function") window.clearPendingChatImage();
+
   const uMsg = document.createElement("div");
   uMsg.className = "msg user";
-  uMsg.innerHTML = `<div class="msg-bubble">${escapeHtml(queryText)}</div>`;
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble";
+  if (pendingImg) {
+    const imgWrap = document.createElement("div");
+    imgWrap.style.marginBottom = "8px";
+    const imgEl = document.createElement("img");
+    imgEl.src = pendingImg;
+    imgEl.alt = "上传的现场图片";
+    imgEl.title = "点击放大查看";
+    imgEl.style.cssText =
+      "display:block;max-width:260px;max-height:200px;border-radius:8px;border:1px solid rgba(255,255,255,0.22);cursor:zoom-in;object-fit:contain;background:#fff;";
+    imgEl.addEventListener("click", () => {
+      const ov = document.createElement("div");
+      ov.style.cssText =
+        "position:fixed;inset:0;z-index:200;background:rgba(5,8,15,0.86);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out;";
+      const big = document.createElement("img");
+      big.src = pendingImg;
+      big.style.cssText =
+        "max-width:94vw;max-height:92vh;border-radius:10px;background:#fff;box-shadow:0 24px 80px rgba(0,0,0,0.7);";
+      ov.appendChild(big);
+      ov.addEventListener("click", () => ov.remove());
+      document.body.appendChild(ov);
+    });
+    imgWrap.appendChild(imgEl);
+    bubble.appendChild(imgWrap);
+  }
+  const textDiv = document.createElement("div");
+  textDiv.textContent = queryText;
+  bubble.appendChild(textDiv);
+  uMsg.appendChild(bubble);
   listEl.appendChild(uMsg);
 
   const msgKey = `live_${Date.now()}`;
@@ -725,9 +757,6 @@ async function sendChat(queryText) {
     const el = aMsg.querySelector(`[data-step="${stepName}"]`);
     if (el) el.className = `step-dot ${cls}`;
   };
-
-  const pendingImg = state.pendingChatImageBase64 || null;
-  if (typeof window.clearPendingChatImage === "function") window.clearPendingChatImage();
 
   const resp = await apiFetch("/chat/stream", {
     method: "POST",
@@ -781,7 +810,9 @@ async function sendChat(queryText) {
           const ia = data.image_analysis;
           const noticeEl = aMsg.querySelector(".slot-notice");
           if (noticeEl) {
-            if (ia.status === "ocr_ok" || ia.status === "vlm_ok") {
+            if (ia.status === "ocr_vlm_hybrid") {
+              noticeEl.innerHTML = `<div class="verify-banner ok">📷 OCR + VLM 混合识图成功（${escapeHtml(ia.engine)}）：${escapeHtml(ia.extracted_hint || "")}</div>`;
+            } else if (ia.status === "ocr_ok" || ia.status === "vlm_ok") {
               noticeEl.innerHTML = `<div class="verify-banner ok">📷 识图成功（${escapeHtml(ia.engine)}）：${escapeHtml(ia.extracted_hint || "")}</div>`;
             } else if (ia.message) {
               noticeEl.innerHTML = `<div class="verify-banner warn">📷 ${escapeHtml(ia.message)}</div>`;
@@ -974,6 +1005,7 @@ async function loadFeedback() {
   const resp = await apiFetch("/feedback?page=1&page_size=30");
   if (!resp.ok) return;
   const data = await resp.json();
+  const canPromote = state.user?.role === "doc_admin" || state.user?.role === "super_admin";
   const rows = (data.items || [])
     .map(
       (f) => `<tr>
@@ -985,7 +1017,12 @@ async function loadFeedback() {
       <td>${f.rating > 0 ? `<span class="badge badge-ok">👍 准确</span>` : `<span class="badge badge-danger">👎 纠错</span>`}</td>
       <td>${(f.issue_tags || []).map((t) => `<span class="badge ${f.rating > 0 ? "badge-ok" : "badge-warn"}">${escapeHtml(FEEDBACK_TAG_LABELS[t] || t)}</span>`).join(" ") || "-"}</td>
       <td>${escapeHtml(f.comment || "-")}</td>
-      <td><button class="btn-ghost" data-trace-id="${escapeHtml(f.trace_id)}">透视 Trace</button></td>
+      <td>
+        <span style="display:inline-flex;gap:5px;flex-wrap:wrap;">
+          <button class="btn-ghost v1-tbtn" data-trace-id="${escapeHtml(f.trace_id)}">透视 Trace</button>
+          ${canPromote && f.max_sensitivity !== "L4_RESTRICTED" ? `<button class="btn-primary v1-tbtn" data-promote-fb="${escapeHtml(f.feedback_id)}">沉淀至评测集</button>` : ""}
+        </span>
+      </td>
     </tr>`
     )
     .join("");
@@ -2296,3 +2333,57 @@ document.addEventListener("change", (e) => {
     });
   }
 })();
+
+
+// ==================== V2.0 Feedback Promote-to-Eval & Auditor Watermark Trace ====================
+document.addEventListener("click", async (e) => {
+  const promoBtn = e.target.closest("[data-promote-fb]");
+  if (promoBtn) {
+    const fbId = promoBtn.dataset.promoteFb;
+    const pagesRaw = window.prompt("可选：输入期望命中的 PDF 物理页码（多个用逗号分隔，如 12,13；留空直接提交）：", "");
+    if (pagesRaw === null) return;
+    const expectedPages = pagesRaw
+      .split(/[,，\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    const resp = await apiFetch(`/feedback/${encodeURIComponent(fbId)}/promote-to-eval`, {
+      method: "POST",
+      body: JSON.stringify({ expected_pages: expectedPages, expected_points: [] }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      showToast(`已沉淀至加密评测回归集（${data.case_id}），等待 sec_admin 审核`);
+    } else {
+      const j = await resp.json().catch(() => ({}));
+      showToast(j?.error?.message || `沉淀失败（HTTP ${resp.status}）`, "err");
+    }
+    return;
+  }
+
+  if (e.target.id === "wm-lookup-btn") {
+    const inp = document.getElementById("wm-lookup-input");
+    const out = document.getElementById("wm-lookup-result");
+    const wid = (inp?.value || "").trim();
+    if (!wid) {
+      showToast("请输入 16 位 watermark_id", "err");
+      return;
+    }
+    if (out) out.innerHTML = `<div style="color:var(--muted);font-size:12.5px;">正在取证查询并写入审计日志...</div>`;
+    const resp = await apiFetch(`/audit/watermarks/${encodeURIComponent(wid)}`);
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      if (out) out.innerHTML = `<div class="error-box">${escapeHtml(j?.error?.message || `未找到记录（HTTP ${resp.status}）`)}</div>`;
+      if (typeof loadAuditLogs === "function") loadAuditLogs();
+      return;
+    }
+    const r = await resp.json();
+    if (out) {
+      out.innerHTML = `<div class="verify-banner ok" style="display:block;line-height:1.7;">
+        <b>✅ 盲水印溯源命中：</b><code>${escapeHtml(r.watermark_id)}</code><br/>
+        查看人：<b>${escapeHtml(r.username)}</b>（<code>${escapeHtml(r.user_id)}</code>） · 出口 IP：<code>${escapeHtml(r.client_ip)}</code><br/>
+        文档 ID：<code>${escapeHtml(r.doc_id)}</code> · 物理页码：<b>P.${escapeHtml(r.pdf_page_index)}</b> · 时间：<code>${escapeHtml(String(r.created_at || "").slice(0, 19).replace("T", " "))}</code>
+      </div>`;
+    }
+    if (typeof loadAuditLogs === "function") loadAuditLogs();
+  }
+});

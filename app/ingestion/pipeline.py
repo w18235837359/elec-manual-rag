@@ -12,8 +12,17 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from app.core.config import Settings
 from app.core.metrics import INGESTION_JOBS_TOTAL
+from app.core.security import OutboundGuard
 from app.ingestion.chunker import ElectricalManualChunker
 from app.ingestion.model_matcher import ModelMatcher
+from app.ingestion.multimodal import (
+    DisabledVlmProvider,
+    NoopOcrProvider,
+    build_ocr_provider,
+    build_vlm_provider,
+    resolve_page_three_tier,
+    should_trigger_ocr,
+)
 from app.ingestion.normalizer import inspect_pdf_and_clean_blocks
 from app.ingestion.parsers.base import ParsedBlock
 from app.ingestion.parsers.docling_parser import get_parser
@@ -174,6 +183,56 @@ class IngestionPipeline:
                         (Jsonb(page_label_map), diagram_pages, doc_id),
                     )
                 await conn.commit()
+
+            # Step 1.6 (V2.2): 3-tier fallback (PDF native -> CPU OCR -> VLM) ONLY for sparse/scanned pages
+            if self.settings.enable_ocr_fallback or self.settings.enable_offline_vlm_caption:
+                guard = OutboundGuard.from_settings(self.settings)
+                ocr_prov = build_ocr_provider(self.settings, guard)
+                vlm_prov = build_vlm_provider(self.settings, guard)
+                if not (isinstance(ocr_prov, NoopOcrProvider) and isinstance(vlm_prov, DisabledVlmProvider)):
+                    text_by_page: Dict[int, str] = {}
+                    for blk in all_blocks:
+                        pno = int(getattr(blk, "page_num", 0) or 0)
+                        if pno > 0:
+                            text_by_page[pno] = (text_by_page.get(pno, "") + "\n" + str(getattr(blk, "text", ""))).strip()
+                    sparse_pages = [
+                        p for p in range(1, total_pages + 1)
+                        if should_trigger_ocr(text_by_page.get(p, ""), self.settings.ocr_min_native_chars)
+                    ]
+                    if sparse_pages:
+                        from app.preview.renderer import render_pdf_page_sync
+
+                        def _render_for_fallback(pno: int, dpi: int) -> bytes:
+                            b, _ = render_pdf_page_sync(
+                                pdf_path=file_path,
+                                pdf_page_index=pno,
+                                dpi=dpi,
+                                output_format="jpeg",
+                            )
+                            return b
+
+                        ocr_cache: Dict[str, Any] = {}
+                        for sp in sparse_pages[:40]:
+                            tier_res = await resolve_page_three_tier(
+                                page_num=sp,
+                                native_text=text_by_page.get(sp, ""),
+                                render_image_fn=_render_for_fallback,
+                                ocr_provider=ocr_prov,
+                                vlm_provider=vlm_prov,
+                                doc_id=doc_id,
+                                min_native_chars=self.settings.ocr_min_native_chars,
+                                ocr_confidence_threshold=self.settings.ocr_confidence_threshold,
+                                ocr_cache=ocr_cache,
+                            )
+                            if tier_res.text and tier_res.tier_used != "pdf_native":
+                                all_blocks.append(
+                                    ParsedBlock(
+                                        page_num=sp,
+                                        text=tier_res.text,
+                                        block_type="text",
+                                        section_path=f"第{sp}页（{tier_res.tier_used}）",
+                                    )
+                                )
 
             # Step 2: Load device model dict & chunk document
             await self.pg.update_job_progress(job_id, stage="chunking", progress_pct=65)

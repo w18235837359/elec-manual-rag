@@ -24,9 +24,13 @@ from app.ingestion.multimodal import (
     classify_ocr_chunk_type,
     partition_chunks_for_rag,
     recognize_page_with_timeout_and_cache,
+    resolve_page_three_tier,
     should_trigger_ocr,
 )
-from app.ingestion.vlm_caption_batch import run_offline_vlm_caption_batch
+from app.ingestion.vlm_caption_batch import (
+    index_diagram_captions_to_qdrant,
+    run_offline_vlm_caption_batch,
+)
 
 
 class FakeColdLoadVlm(VlmCaptionProvider):
@@ -248,6 +252,107 @@ class TestV22Multimodal(unittest.TestCase):
         oversized = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1024).decode("ascii")
         with self.assertRaises(ValueError):
             decode_and_validate_chat_image(oversized, max_bytes=128)
+
+    def test_index_diagram_captions_to_qdrant_marks_indexed_and_sets_modality(self) -> None:
+        class FakePg:
+            def __init__(self) -> None:
+                self.marked = []
+
+            async def list_ready_diagram_captions(self, doc_id: str):
+                return [
+                    {
+                        "caption_id": f"cap_{doc_id}_10_0",
+                        "doc_id": doc_id,
+                        "pdf_page_index": 10,
+                        "diagram_index": 0,
+                        "caption_text": "[AI 生成图注·仅用于定位原图] MD-SI-DP1 外观图含 DB9 与 S1",
+                        "vlm_model": "qwen3.5-4b",
+                        "brand": "汇川",
+                        "device_models": ["MD-SI-DP1"],
+                        "linked_parent_id": "par_10",
+                    }
+                ]
+
+            async def mark_diagram_captions_indexed(self, ids):
+                self.marked.extend(ids)
+                return len(ids)
+
+        class FakeModel:
+            async def embed(self, texts, input_type="passage"):
+                _ = input_type
+                return [[0.1, 0.2, 0.3] for _ in texts]
+
+        class FakeQdrant:
+            def __init__(self) -> None:
+                self.upserted = []
+
+            async def upsert_chunks(self, collection_or_alias, doc_id, brand, chunks, dense_vectors, sparse_vectors):
+                _ = (collection_or_alias, doc_id, brand, dense_vectors, sparse_vectors)
+                self.upserted.extend(chunks)
+                return len(chunks)
+
+        pg, qd, mc = FakePg(), FakeQdrant(), FakeModel()
+        cnt = asyncio.run(index_diagram_captions_to_qdrant("doc_demo", pg, qd, mc, "manual_chunks_prod"))
+        self.assertEqual(cnt, 1)
+        self.assertEqual(pg.marked, ["cap_doc_demo_10_0"])
+        self.assertEqual(qd.upserted[0]["source_modality"], "diagram_caption")
+        self.assertGreaterEqual(qd.upserted[0]["chunk_index"], 900000)
+
+    def test_three_tier_fallback_pdf_ocr_vlm(self) -> None:
+        class HighConfOcr(OcrProvider):
+            async def recognize_page(self, image_bytes: bytes, confidence_threshold: float = 0.80) -> OcrResult:
+                _ = (image_bytes, confidence_threshold)
+                return OcrResult(text="扫描件识别正文：CP320 Err14 过热保护", confidence=0.93, engine="rapidocr", chunk_type="text")
+
+        class LowConfOcr(OcrProvider):
+            async def recognize_page(self, image_bytes: bytes, confidence_threshold: float = 0.80) -> OcrResult:
+                _ = (image_bytes, confidence_threshold)
+                return OcrResult(text="DB9 S1 J2", confidence=0.55, engine="rapidocr", chunk_type="ocr_low_conf")
+
+        vlm = FakeColdLoadVlm()
+
+        # Tier 1: native PDF text >= 30 chars -> skips OCR & VLM
+        r1 = asyncio.run(
+            resolve_page_three_tier(
+                page_num=1,
+                native_text="这是一页完整的电子版电气说明书正文内容，超过三十个有效字符，走原生直提。",
+                render_image_fn=lambda _p, _d: b"img",
+                ocr_provider=HighConfOcr(),
+                vlm_provider=vlm,
+                doc_id="doc_3t",
+            )
+        )
+        self.assertEqual(r1.tier_used, "pdf_native")
+        self.assertEqual(r1.source_modality, "native")
+
+        # Tier 2: sparse page + high-confidence OCR -> returns ocr_high_conf without calling VLM
+        r2 = asyncio.run(
+            resolve_page_three_tier(
+                page_num=2,
+                native_text="",
+                render_image_fn=lambda _p, _d: b"img",
+                ocr_provider=HighConfOcr(),
+                vlm_provider=vlm,
+                doc_id="doc_3t",
+            )
+        )
+        self.assertEqual(r2.tier_used, "ocr")
+        self.assertEqual(r2.source_modality, "ocr_high_conf")
+
+        # Tier 3: sparse page + low-confidence OCR -> falls back to OCR-guided VLM hybrid
+        r3 = asyncio.run(
+            resolve_page_three_tier(
+                page_num=3,
+                native_text="",
+                render_image_fn=lambda _p, _d: b"img",
+                ocr_provider=LowConfOcr(),
+                vlm_provider=vlm,
+                doc_id="doc_3t",
+            )
+        )
+        self.assertEqual(r3.tier_used, "ocr_vlm_hybrid")
+        self.assertEqual(r3.source_modality, "diagram_caption")
+        self.assertIn("DB9 S1 J2", r3.text)
 
 
 if __name__ == "__main__":

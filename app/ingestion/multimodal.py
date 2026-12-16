@@ -38,6 +38,13 @@ VLM_ELECTRICAL_CAPTION_PROMPT = (
     "3) 严禁猜测或编造图中看不清的电压、电流、扭矩或参数设定值。"
 )
 
+VLM_CHAT_PHOTO_PROMPT = (
+    "你是工业电气设备现场排障识图助手。请严格客观地描述图片中肉眼明确可见的内容（不超过 120 字）：\n"
+    "1) 识别图中的设备型号、章节/图号、屏幕状态码、故障码、参数名称或可见文字；\n"
+    "2) 若为接线图或实物，再客观描述可见接口与连线；不要把屏幕状态码（如 S5）或普通编号臆断为物理接线端子；\n"
+    "3) 严禁猜测或编造图中未出现的数值或结论。"
+)
+
 
 @dataclass(frozen=True)
 class OcrResult:
@@ -120,6 +127,52 @@ class NoopOcrProvider(OcrProvider):
     ) -> OcrResult:
         _ = (image_bytes, confidence_threshold)
         return OcrResult(text="", confidence=0.0, engine="noop", chunk_type="ocr_low_conf")
+
+
+class LocalRapidOcrProvider(OcrProvider):
+    """In-process CPU RapidOCR provider (0 MB GPU VRAM, zero network hop, Apache-2.0)."""
+
+    _shared_engine: Optional[Any] = None
+
+    @classmethod
+    def _get_engine(cls) -> Any:
+        if cls._shared_engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            cls._shared_engine = RapidOCR()
+        return cls._shared_engine
+
+    async def recognize_page(
+        self,
+        image_bytes: bytes,
+        confidence_threshold: float = 0.80,
+    ) -> OcrResult:
+        def _run_sync() -> OcrResult:
+            import io
+            import numpy as np
+            from PIL import Image
+
+            engine = self._get_engine()
+            arr = np.asarray(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+            result, _ = engine(arr)
+            lines: List[str] = []
+            confs: List[float] = []
+            for item in result or []:
+                if len(item) >= 3:
+                    txt = str(item[1] or "").strip()
+                    sc = float(item[2] or 0.0)
+                    if txt:
+                        lines.append(txt)
+                        confs.append(sc)
+            avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0
+            return OcrResult(
+                text="\n".join(lines),
+                confidence=avg_conf,
+                engine="rapidocr_local_cpu",
+                chunk_type=classify_ocr_chunk_type(avg_conf, threshold=confidence_threshold),
+            )
+
+        return await asyncio.to_thread(_run_sync)
 
 
 class HttpOcrProvider(OcrProvider):
@@ -209,6 +262,7 @@ class VlmCaptionProvider(abc.ABC):
         pdf_page_index: int,
         diagram_index: int,
         context_hint: str = "",
+        prompt_override: Optional[str] = None,
     ) -> DiagramCaptionResult:
         """Generate a retrieval-only diagram caption strictly tagged `diagram_caption`."""
 
@@ -237,6 +291,7 @@ class DisabledVlmProvider(VlmCaptionProvider):
         pdf_page_index: int,
         diagram_index: int,
         context_hint: str = "",
+        prompt_override: Optional[str] = None,
     ) -> DiagramCaptionResult:
         _ = (image_bytes, context_hint)
         raise RuntimeError(
@@ -302,6 +357,7 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
         pdf_page_index: int,
         diagram_index: int,
         context_hint: str = "",
+        prompt_override: Optional[str] = None,
     ) -> DiagramCaptionResult:
         import io
         import httpx
@@ -327,7 +383,7 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
                 mime = "image/jpeg"
 
         b64 = base64.b64encode(send_bytes).decode("ascii")
-        user_prompt = VLM_ELECTRICAL_CAPTION_PROMPT
+        user_prompt = prompt_override or VLM_ELECTRICAL_CAPTION_PROMPT
         if context_hint:
             user_prompt = f"{user_prompt}\n页面上下文参考：{context_hint[:200]}"
 
@@ -393,12 +449,121 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
 
 
 def build_ocr_provider(settings: Settings, guard: OutboundGuard) -> OcrProvider:
-    if not settings.enable_ocr_fallback or not settings.ocr_service_url.strip():
+    if not settings.enable_ocr_fallback:
         return NoopOcrProvider()
-    return HttpOcrProvider(settings.ocr_service_url.strip(), guard)
+    url = settings.ocr_service_url.strip()
+    if not url:
+        return NoopOcrProvider()
+    if url.lower() == "local":
+        return LocalRapidOcrProvider()
+    return HttpOcrProvider(url, guard)
 
 
 def build_vlm_provider(settings: Settings, guard: OutboundGuard) -> VlmCaptionProvider:
     if not settings.enable_offline_vlm_caption:
         return DisabledVlmProvider()
     return LocalVlmCaptionProvider(settings, guard)
+
+
+# ==================== Three-Tier Fallback: PDF Native -> CPU OCR -> VLM ====================
+
+
+@dataclass(frozen=True)
+class ThreeTierPageResult:
+    page_num: int
+    text: str
+    source_modality: str  # native | ocr_high_conf | ocr_low_conf | diagram_caption
+    tier_used: str        # pdf_native | ocr | ocr_low_conf | vlm | ocr_vlm_hybrid | empty
+    ocr_confidence: Optional[float] = None
+
+
+async def resolve_page_three_tier(
+    page_num: int,
+    native_text: str,
+    render_image_fn: Any,
+    ocr_provider: OcrProvider,
+    vlm_provider: VlmCaptionProvider,
+    doc_id: str,
+    min_native_chars: int = 30,
+    ocr_confidence_threshold: float = 0.80,
+    ocr_cache: Optional[Dict[str, OcrResult]] = None,
+    ocr_timeout_sec: float = DEFAULT_OCR_PAGE_TIMEOUT_SEC,
+) -> ThreeTierPageResult:
+    """Strict 3-tier industrial fallback: PDF native -> CPU RapidOCR (150 DPI) -> VLM (OCR-guided).
+
+    - Tier 1 (PDF native): if native text >= `min_native_chars`, returns immediately (0 OCR, 0 VLM).
+    - Tier 2 (CPU OCR): runs with 15s timeout & SHA-256 cache; high confidence (>= 0.80) returns `ocr_high_conf`.
+    - Tier 3 (VLM fallback): when OCR yields empty/low-confidence text (e.g. pure wiring schematic),
+      passes image + any OCR snippets as `context_hint` into VLM (`diagram_caption`, retrieval-only).
+    """
+    if not should_trigger_ocr(native_text, min_native_chars=min_native_chars):
+        return ThreeTierPageResult(
+            page_num=page_num,
+            text=native_text.strip(),
+            source_modality="native",
+            tier_used="pdf_native",
+        )
+
+    img_bytes: Optional[bytes] = None
+    ocr_res: Optional[OcrResult] = None
+
+    if not isinstance(ocr_provider, NoopOcrProvider):
+        img_bytes = render_image_fn(page_num, OCR_RENDER_DPI)
+        ocr_res = await recognize_page_with_timeout_and_cache(
+            ocr_provider,
+            img_bytes,
+            cache=ocr_cache,
+            confidence_threshold=ocr_confidence_threshold,
+            timeout_sec=ocr_timeout_sec,
+        )
+        if ocr_res.text and ocr_res.chunk_type == "text":
+            return ThreeTierPageResult(
+                page_num=page_num,
+                text=ocr_res.text,
+                source_modality="ocr_high_conf",
+                tier_used="ocr",
+                ocr_confidence=ocr_res.confidence,
+            )
+
+    if not isinstance(vlm_provider, DisabledVlmProvider):
+        if img_bytes is None:
+            img_bytes = render_image_fn(page_num, OCR_RENDER_DPI)
+        ocr_hint = f"OCR识别参考文字：{ocr_res.text[:200]}" if (ocr_res and ocr_res.text) else ""
+        try:
+            cap = await vlm_provider.caption_diagram(
+                image_bytes=img_bytes,
+                doc_id=doc_id,
+                pdf_page_index=page_num,
+                diagram_index=0,
+                context_hint=ocr_hint,
+            )
+            combined = (
+                f"{cap.caption_text}\n[OCR辅助编号] {ocr_res.text[:200]}"
+                if (ocr_res and ocr_res.text)
+                else cap.caption_text
+            )
+            return ThreeTierPageResult(
+                page_num=page_num,
+                text=combined,
+                source_modality="diagram_caption",
+                tier_used="ocr_vlm_hybrid" if (ocr_res and ocr_res.text) else "vlm",
+                ocr_confidence=ocr_res.confidence if ocr_res else None,
+            )
+        except Exception as exc:
+            logger.warning("Tier-3 VLM fallback failed on page %s: %s", page_num, exc)
+
+    if ocr_res and ocr_res.text:
+        return ThreeTierPageResult(
+            page_num=page_num,
+            text=ocr_res.text,
+            source_modality="ocr_low_conf",
+            tier_used="ocr_low_conf",
+            ocr_confidence=ocr_res.confidence,
+        )
+
+    return ThreeTierPageResult(
+        page_num=page_num,
+        text=(native_text or "").strip(),
+        source_modality="native",
+        tier_used="empty",
+    )

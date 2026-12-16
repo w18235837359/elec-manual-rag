@@ -15,7 +15,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
-from typing import Awaitable, Callable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, List, Optional, Sequence, Set, Tuple
 
 from app.core.config import get_settings
 from app.core.security import FieldCipher, OutboundGuard
@@ -43,6 +43,62 @@ class DiagramBatchSummary:
     captioned_count: int
     dry_run: bool
     results: List[DiagramCaptionResult]
+    indexed_count: int = 0
+
+
+async def index_diagram_captions_to_qdrant(
+    doc_id: str,
+    pg: Any,
+    qdrant: Any,
+    model_client: Any,
+    collection_alias: str,
+) -> int:
+    """Embed PG `diagram_captions (status='ready')` with dense+sparse vectors and upsert to Qdrant.
+
+    Strictly tags `source_modality='diagram_caption'` and uses high `chunk_index` offset (>= 900000)
+    so caption vectors never collide with native text chunks and stay retrieval-only.
+    """
+    from app.ingestion.tokenizer import ElectricalTokenizer
+
+    rows = await pg.list_ready_diagram_captions(doc_id)
+    if not rows:
+        return 0
+
+    tokenizer = ElectricalTokenizer()
+    texts = [str(r["caption_text"]) for r in rows]
+    dense_vecs = await model_client.embed(texts, input_type="passage")
+    sparse_vecs = [tokenizer.encode_sparse(t) for t in texts]
+
+    brand = str(rows[0].get("brand") or "")
+    chunk_dicts = []
+    for r in rows:
+        pno = int(r["pdf_page_index"])
+        didx = int(r["diagram_index"])
+        chunk_dicts.append(
+            {
+                "chunk_id": str(r["caption_id"]),
+                "parent_id": str(r.get("linked_parent_id") or f"diag_parent:{doc_id}:p{pno}"),
+                "chunk_index": 900000 + pno * 100 + didx,
+                "applicable_models": list(r.get("device_models") or []),
+                "chunk_type": "diagram_caption",
+                "source_modality": "diagram_caption",
+                "page_start": pno,
+                "page_end": pno,
+                "has_safety_warning": False,
+                "content": str(r["caption_text"]),
+            }
+        )
+
+    upserted = await qdrant.upsert_chunks(
+        collection_or_alias=collection_alias,
+        doc_id=doc_id,
+        brand=brand,
+        chunks=chunk_dicts,
+        dense_vectors=dense_vecs,
+        sparse_vectors=sparse_vecs,
+    )
+    await pg.mark_diagram_captions_indexed([str(r["caption_id"]) for r in rows])
+    return upserted
 
 
 async def run_offline_vlm_caption_batch(
@@ -168,7 +224,7 @@ async def _run_cli(args: argparse.Namespace) -> DiagramBatchSummary:
         on_saved = _save_cb
 
     try:
-        return await run_offline_vlm_caption_batch(
+        summary = await run_offline_vlm_caption_batch(
             pdf_path=args.pdf,
             doc_id=args.doc_id,
             vlm_provider=vlm,
@@ -176,6 +232,35 @@ async def _run_cli(args: argparse.Namespace) -> DiagramBatchSummary:
             dry_run=args.dry_run,
             max_diagrams=args.limit,
             on_caption_saved=on_saved,
+        )
+        indexed_cnt = 0
+        if args.index and not args.dry_run and pg is not None:
+            from app.retrieval.model_client import ModelServiceClient
+            from app.storage.qdrant_store import QdrantHybridStore
+
+            qdrant = QdrantHybridStore(settings, guard)
+            model_client = ModelServiceClient(settings, guard)
+            await qdrant.open()
+            try:
+                indexed_cnt = await index_diagram_captions_to_qdrant(
+                    doc_id=args.doc_id,
+                    pg=pg,
+                    qdrant=qdrant,
+                    model_client=model_client,
+                    collection_alias=settings.qdrant_prod_alias,
+                )
+            finally:
+                await model_client.close()
+                await qdrant.close()
+        return DiagramBatchSummary(
+            doc_id=summary.doc_id,
+            scanned_pages=summary.scanned_pages,
+            detected_diagrams=summary.detected_diagrams,
+            skipped_existing=summary.skipped_existing,
+            captioned_count=summary.captioned_count,
+            dry_run=summary.dry_run,
+            results=summary.results,
+            indexed_count=indexed_cnt,
         )
     finally:
         if pg is not None:
@@ -188,6 +273,7 @@ def main() -> None:
     parser.add_argument("--doc-id", required=True, help="Target document ID")
     parser.add_argument("--dry-run", action="store_true", help="Detect diagrams only without loading VLM")
     parser.add_argument("--persist", action="store_true", help="Read checkpoints & persist captions into PG diagram_captions")
+    parser.add_argument("--index", action="store_true", help="Also embed & upsert ready diagram captions into Qdrant")
     parser.add_argument("--limit", type=int, default=50, help="Max diagrams to process in one batch")
     args = parser.parse_args()
 
@@ -200,6 +286,7 @@ def main() -> None:
                 "detected_diagrams": summary.detected_diagrams,
                 "skipped_existing": summary.skipped_existing,
                 "captioned_count": summary.captioned_count,
+                "indexed_count": summary.indexed_count,
                 "dry_run": summary.dry_run,
             },
             ensure_ascii=False,
