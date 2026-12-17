@@ -125,6 +125,8 @@ services:
       - /tmp:size=512m,noexec,nosuid
     mem_limit: 4g
     cpus: 2.0
+    healthcheck:
+      disable: true
     env_file:
       - .env
     networks:

@@ -41,5 +41,15 @@ services:
       retries: 60
 
   qdrant:
+    networks:
+      - backend_net
+      - frontend_net
     ports:
       - "127.0.0.1:6333:6333"
+
+  postgres:
+    networks:
+      - backend_net
+      - frontend_net
+    ports:
+      - "127.0.0.1:5432:5432"

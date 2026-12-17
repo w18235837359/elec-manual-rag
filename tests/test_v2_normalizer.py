@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 import unittest
 
 from app.ingestion.normalizer import (
@@ -10,7 +12,9 @@ from app.ingestion.normalizer import (
     PositionedLine,
     cluster_1d_coordinates,
     extract_page_labels_and_diagrams,
+    inspect_pdf_and_clean_blocks,
 )
+from app.ingestion.parsers.base import ParsedBlock
 
 
 class TestV2Normalizer(unittest.TestCase):
@@ -75,6 +79,72 @@ class TestV2Normalizer(unittest.TestCase):
         ]
         cleaner = HeaderFooterCleaner()
         self.assertEqual(cleaner.detect_noise_line_indices(pages), set())
+
+    def test_inspect_pdf_and_clean_blocks_strips_parsed_block_content_and_guards_cad_pages(self) -> None:
+        find_tables_calls = []
+
+        class _FakePage:
+            def __init__(self, pno: int, heavy_cad: bool = False) -> None:
+                self.pno = pno
+                self.height = 842.0
+                self.curves = [{}] * (1600 if heavy_cad else 2)
+                self.lines = []
+                self.edges = []
+                self.images = []
+
+            def find_tables(self):
+                find_tables_calls.append(self.pno)
+                return []
+
+            def extract_text_lines(self):
+                return [
+                    {"text": "CP320 用户手册", "top": 20.0, "bottom": 32.0},
+                    {"text": f"正文内容第 {self.pno} 页", "top": 300.0, "bottom": 315.0},
+                    {"text": "注意：断电后等待 10 分钟！", "top": 790.0, "bottom": 802.0},
+                    {"text": f"- {self.pno} -", "top": 812.0, "bottom": 824.0},
+                ]
+
+        class _FakePdf:
+            def __init__(self) -> None:
+                self.pages = [_FakePage(p, heavy_cad=(p == 5)) for p in range(1, 13)]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_pdfplumber = types.ModuleType("pdfplumber")
+        fake_pdfplumber.open = lambda _path: _FakePdf()  # type: ignore[attr-defined]
+        old_mod = sys.modules.get("pdfplumber")
+        sys.modules["pdfplumber"] = fake_pdfplumber
+        try:
+            blocks = [
+                ParsedBlock(
+                    block_type="text",
+                    content=f"CP320 用户手册\n正文内容第 {p} 页\n注意：断电后等待 10 分钟！\n- {p} -",
+                    page_num=p,
+                )
+                for p in range(1, 13)
+            ]
+            cleaned, label_map, diagram_pages = inspect_pdf_and_clean_blocks("dummy.pdf", blocks)
+        finally:
+            if old_mod is None:
+                sys.modules.pop("pdfplumber", None)
+            else:
+                sys.modules["pdfplumber"] = old_mod
+
+        # BUG-02: page 5 (1600 vector edges > 1500) must skip find_tables()
+        self.assertNotIn(5, find_tables_calls)
+        self.assertEqual(diagram_pages, [5])
+        self.assertEqual(label_map["1"], "P.1")
+
+        # BUG-01: repeated header & footer page numbers stripped from ParsedBlock.content, warning preserved
+        self.assertEqual(len(cleaned), 12)
+        for blk in cleaned:
+            self.assertNotIn("CP320 用户手册", blk.content)
+            self.assertIn("正文内容第", blk.content)
+            self.assertIn("注意：断电后等待 10 分钟！", blk.content)
 
 
 if __name__ == "__main__":

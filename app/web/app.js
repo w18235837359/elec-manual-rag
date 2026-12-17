@@ -2201,7 +2201,7 @@ async function loadEvalFlywheel() {
   const split = splitSel ? splitSel.value : "regression";
   wrap.innerHTML = `<div style="color:var(--muted);padding:20px;text-align:center;">正在查询加密评测库...</div>`;
   try {
-    const resp = await apiFetch(`/eval/cases?dataset_split=${encodeURIComponent(split)}`);
+    const resp = await apiFetch(`/eval/cases?split=${encodeURIComponent(split)}`);
     if (!resp.ok) {
       const j = await resp.json().catch(() => ({}));
       throw new Error(j?.error?.message || `加载评测库失败（HTTP ${resp.status}）`);

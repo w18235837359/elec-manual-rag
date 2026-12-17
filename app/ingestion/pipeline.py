@@ -7,6 +7,8 @@ import json
 import logging
 import multiprocessing
 import os
+import queue
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -70,18 +72,45 @@ def parse_pdf_batch_isolated(
         daemon=True,
     )
     proc.start()
-    proc.join(timeout=timeout_sec)
+    deadline = time.monotonic() + float(timeout_sec)
+    result_item: Optional[tuple] = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            # Drain queue BEFORE joining to avoid Linux >64KB pipe buffer deadlock
+            result_item = q.get(timeout=min(0.5, remaining))
+            break
+        except queue.Empty:
+            if not proc.is_alive():
+                try:
+                    result_item = q.get_nowait()
+                except queue.Empty:
+                    result_item = None
+                break
+
+    if result_item is None:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.kill()
+            raise TimeoutError(
+                f"PDF batch [{page_start}-{page_end}] exceeded {timeout_sec}s hard sandbox timeout."
+            )
+        proc.join(timeout=5)
+        raise RuntimeError(
+            f"PDF batch [{page_start}-{page_end}] exited unexpectedly (code={proc.exitcode})."
+        )
+
+    proc.join(timeout=5)
     if proc.is_alive():
         proc.terminate()
-        proc.join(timeout=5)
+        proc.join(timeout=2)
         if proc.is_alive():
             proc.kill()
-        raise TimeoutError(
-            f"PDF batch [{page_start}-{page_end}] exceeded {timeout_sec}s hard sandbox timeout."
-        )
-    if q.empty():
-        raise RuntimeError(f"PDF batch [{page_start}-{page_end}] exited unexpectedly (code={proc.exitcode}).")
-    status, payload = q.get()
+    status, payload = result_item
     if status != "ok":
         raise RuntimeError(f"PDF batch [{page_start}-{page_end}] parse error: {payload}")
     return [ParsedBlock(**item) for item in payload]
@@ -194,7 +223,7 @@ class IngestionPipeline:
                     for blk in all_blocks:
                         pno = int(getattr(blk, "page_num", 0) or 0)
                         if pno > 0:
-                            text_by_page[pno] = (text_by_page.get(pno, "") + "\n" + str(getattr(blk, "text", ""))).strip()
+                            text_by_page[pno] = (text_by_page.get(pno, "") + "\n" + str(getattr(blk, "content", ""))).strip()
                     sparse_pages = [
                         p for p in range(1, total_pages + 1)
                         if should_trigger_ocr(text_by_page.get(p, ""), self.settings.ocr_min_native_chars)
@@ -227,9 +256,9 @@ class IngestionPipeline:
                             if tier_res.text and tier_res.tier_used != "pdf_native":
                                 all_blocks.append(
                                     ParsedBlock(
-                                        page_num=sp,
-                                        text=tier_res.text,
                                         block_type="text",
+                                        content=tier_res.text,
+                                        page_num=sp,
                                         section_path=f"第{sp}页（{tier_res.tier_used}）",
                                     )
                                 )

@@ -248,7 +248,11 @@ def inspect_pdf_and_clean_blocks(
                     if (float(im["x1"]) - float(im["x0"])) >= 150.0
                     and (float(im["bottom"]) - float(im["top"])) >= 150.0
                 )
-                table_bboxes = [t.bbox for t in (page.find_tables() or []) if getattr(t, "bbox", None)]
+                table_bboxes = (
+                    []
+                    if vec_edges > vector_edge_threshold
+                    else [t.bbox for t in (page.find_tables() or []) if getattr(t, "bbox", None)]
+                )
                 lines: List[PositionedLine] = []
                 for wline in page.extract_text_lines() or []:
                     txt = (wline.get("text") or "").strip()
@@ -303,7 +307,8 @@ def inspect_pdf_and_clean_blocks(
     for blk in blocks:
         btype = getattr(blk, "block_type", "text")
         pno = int(getattr(blk, "page_num", 0) or 0)
-        text = str(getattr(blk, "text", "") or "")
+        has_content = hasattr(blk, "content")
+        text = str(getattr(blk, "content" if has_content else "text", "") or "")
         noise_set = noise_norm_by_page.get(pno)
         if btype == "table" or not noise_set or not text:
             cleaned_blocks.append(blk)
@@ -316,7 +321,10 @@ def inspect_pdf_and_clean_blocks(
         ]
         new_text = "\n".join(kept_lines).strip()
         if new_text:
-            blk.text = new_text  # type: ignore[attr-defined]
+            if has_content:
+                blk.content = new_text  # type: ignore[attr-defined]
+            else:
+                blk.text = new_text  # type: ignore[attr-defined]
             cleaned_blocks.append(blk)
 
     return cleaned_blocks, page_label_map, diagram_pages
