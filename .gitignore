@@ -54,4 +54,8 @@ Thumbs.db
 
 # 5. Internal Docs, Roadmaps & Personal Notes (Keep local only, never push)
 docs/
+training/
+eval/demo_qa_10_cases.md
+full-code.md
+part2.md
 

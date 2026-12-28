@@ -11,7 +11,7 @@ networks:
     driver: bridge
   backend_net:
     driver: bridge
-    internal: true  # Kernel-level no public internet route for all pure-backend containers
+    internal: true  #内核级别所有纯后台容器都没有公共互联网路由
 
 volumes:
   pg_data:
@@ -45,8 +45,8 @@ services:
     networks:
       - backend_net
     environment:
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-CHANGE_ME_STRONG_QDRANT_API_KEY}
-      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-CHANGE_ME_STRONG_QDRANT_API_KEY} # 开启API认证
+      QDRANT__TELEMETRY_DISABLED: "true"  # 关闭匿名数据上报
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:

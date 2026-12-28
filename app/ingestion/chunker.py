@@ -102,7 +102,7 @@ class ChunkingResult:
 
 
 class ElectricalManualChunker:
-    """Produces parent_chunks (<= max_parent_tokens) & child_chunks (<= max_child_tokens <= 450)."""
+    """生成父块 子块"""
 
     def __init__(
         self,

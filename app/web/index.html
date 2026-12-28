@@ -571,6 +571,45 @@
     <main id="tab-flywheel" class="tab-panel">
       <div class="panel-container">
         <div class="card">
+          <div class="card-header" style="flex-wrap:wrap;">
+            <div>
+              <h3>📊 RAG 召回率与准确率评测看板（Recall / MRR / 防串台 / 拒答 / 校验器）</h3>
+              <p class="subtitle" style="margin:4px 0 0;">复用 PG <code>eval_runs</code> 与 <code>eval/metrics.py</code> 实时计算并留痕 · 支持生产混合检索与纯向量基线消融对比</p>
+            </div>
+            <div class="header-tools">
+              <div id="eval-run-controls" class="header-tools hidden">
+                <select id="eval-run-source" title="评测数据源" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);font-size:12.5px;">
+                  <option value="sample">内置演示集 (dataset.sample.json)</option>
+                  <option value="regression">回归集 (已审核 regression)</option>
+                  <option value="holdout">验收集 (已审核 holdout)</option>
+                </select>
+                <select id="eval-run-mode" title="检索实验组" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);font-size:12.5px;">
+                  <option value="prod_hybrid_rerank">生产组：混合检索 + Rerank</option>
+                  <option value="fixed_baseline_dense_only">对照组：纯向量 Baseline</option>
+                </select>
+                <button type="button" id="run-eval-btn" class="btn-primary" style="padding:6px 13px;font-size:12.5px;">▶ 一键运行评测</button>
+              </div>
+              <button type="button" id="refresh-eval-runs-btn" class="btn-ghost">↻ 刷新指标</button>
+            </div>
+          </div>
+
+          <div id="eval-runs-err" class="error-box hidden" style="margin-bottom:10px;"></div>
+          <div id="eval-kpi-banner" class="hidden" style="margin-bottom:12px;"></div>
+          <div id="eval-kpi-row" class="kpi-row" style="margin-bottom:14px;"></div>
+
+          <div id="eval-case-details-wrap" class="hidden" style="margin-bottom:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <div id="eval-case-details-title" style="font-size:13px;font-weight:600;">逐题命中明细</div>
+              <button type="button" id="eval-case-details-close" class="btn-ghost v1-tbtn">收起明细</button>
+            </div>
+            <div id="eval-case-details-table" class="table-wrap"></div>
+          </div>
+
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px;">📈 历史评测与消融对比记录</div>
+          <div id="eval-runs-table-wrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
           <div class="card-header">
             <div>
               <h3>🔄 数据飞轮与加密评测库（PG eval_cases）</h3>
@@ -592,6 +631,6 @@
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/app.js?v=20261216v9"></script>
+  <script src="/static/app.js?v=20261224v2"></script>
 </body>
 </html>

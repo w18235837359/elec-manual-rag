@@ -21,18 +21,18 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Elec-RAG Lightweight CPU RapidOCR Service", version="2.2.0")
 
-_ocr_engine: Optional[Any] = None
+_ocr_engine: Optional[Any] = None # 全局变量 进程在就在内存中
 _ocr_init_error: str = ""
 
 
 def _get_engine() -> Any:
-    global _ocr_engine, _ocr_init_error
+    global _ocr_engine, _ocr_init_error # 下面都是全局变量
     if _ocr_engine is not None:
         return _ocr_engine
     try:
         from rapidocr_onnxruntime import RapidOCR
 
-        _ocr_engine = RapidOCR()
+        _ocr_engine = RapidOCR() # 只有第一次请求加载内存
         _ocr_init_error = ""
         return _ocr_engine
     except Exception as exc:

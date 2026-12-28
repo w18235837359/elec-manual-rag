@@ -1,4 +1,4 @@
-"""Qdrant vector store: derived immutable index with Dense + Sparse (Modifier.IDF) + RRF + Alias swap."""
+"""Qdrant 向量存储：基于“稠密向量 + 稀疏向量（使用 IDF 修饰符）+ RRF（倒数排名融合）+ 别名切换”机制构建的不可变索引。"""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class QdrantHybridStore:
                 with_vectors=[self.DENSE_NAME],
             )
         else:
-            sp_idx, sp_val = sparse_query
+            sp_idx, sp_val = sparse_query # 拆除词编号 和权重
             resp = await self.client.query_points(
                 collection_name=collection_or_alias,
                 prefetch=[
@@ -260,15 +260,15 @@ class QdrantHybridStore:
                         limit=sparse_limit,
                     ),
                 ],
-                query=qmodels.FusionQuery(fusion=qmodels.Fusion.RRF),
+                query=qmodels.FusionQuery(fusion=qmodels.Fusion.RRF), # RRF倒数排名融合
                 limit=final_limit,
-                with_payload=True,
-                with_vectors=[self.DENSE_NAME],
+                with_payload=True, # 元数据
+                with_vectors=[self.DENSE_NAME], # 文档的稠密向量
             )
-
-        q_norm = math.sqrt(sum(v * v for v in dense_query)) or 1.0
+        # 计算余弦相似度 防止RRF把稠密向量的相关性给冲掉了 精排模型没开或者报错 Qdrant融合用完就丢 所以这里还得算一次
+        q_norm = math.sqrt(sum(v * v for v in dense_query)) or 1.0 
         hits: List[Dict[str, Any]] = []
-        for pt in resp.points:
+        for pt in resp.points: 
             payload = pt.payload or {}
             # Compute true dense cosine similarity so relevance gating works even when Reranker is off
             dense_cos: Optional[float] = None

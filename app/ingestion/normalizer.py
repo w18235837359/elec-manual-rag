@@ -87,7 +87,7 @@ def extract_page_labels_and_diagrams(
     pages: Sequence[PageInspectionMeta],
     vector_edge_threshold: int = 1500,
 ) -> Tuple[Dict[str, str], List[int]]:
-    """Step A: Extract physical->printed page_label_map & deterministic diagram_pages BEFORE denoising."""
+    """Step A: 去噪前 提取物理页到印刷页的映射"""
     page_label_map: Dict[str, str] = {}
     diagram_pages: List[int] = []
 
@@ -130,7 +130,7 @@ def cluster_1d_coordinates(values: Sequence[float], tolerance_pt: float = 5.0) -
 
 
 class HeaderFooterCleaner:
-    """Dual-immune cross-page repeated header/footer denoiser (Docling & pdfplumber shared)."""
+    """检测页眉页脚噪声行的索引"""
 
     def __init__(
         self,
@@ -225,14 +225,14 @@ def inspect_pdf_and_clean_blocks(
     blocks: Sequence[object],
     vector_edge_threshold: int = 1500,
 ) -> Tuple[List[object], Dict[str, str], List[int]]:
-    """Bridge real PDF files into Step A (page_label_map + diagram_pages) & Step B (header/footer cleaning).
+    """接入页面标签映射 页眉页脚清理
 
-    Never strips table blocks or V1 safety-warning lines; gracefully falls back on any pdfplumber error.
+    警告留着 如果pdfplumber出错 自动降级
     """
     try:
         import pdfplumber
     except ImportError:
-        return list(blocks), {}, []
+        return list(blocks), {}, [] #不处理 直接返回
 
     metas: List[PageInspectionMeta] = []
     try:
@@ -241,29 +241,29 @@ def inspect_pdf_and_clean_blocks(
                 ph = float(page.height or 0.0)
                 if ph <= 0:
                     continue
-                vec_edges = len(page.curves or []) + len(page.lines or []) + len(page.edges or [])
+                vec_edges = len(page.curves or []) + len(page.lines or []) + len(page.edges or []) # 矢量图
                 large_bmps = sum(
                     1
                     for im in (page.images or [])
                     if (float(im["x1"]) - float(im["x0"])) >= 150.0
                     and (float(im["bottom"]) - float(im["top"])) >= 150.0
-                )
+                ) #>= 150pt的大图数量
                 table_bboxes = (
                     []
                     if vec_edges > vector_edge_threshold
                     else [t.bbox for t in (page.find_tables() or []) if getattr(t, "bbox", None)]
-                )
+                ) # 防止卡死
                 lines: List[PositionedLine] = []
                 for wline in page.extract_text_lines() or []:
-                    txt = (wline.get("text") or "").strip()
+                    txt = (wline.get("text") or "").strip() #遍历所有获取文本
                     if not txt:
-                        continue
-                    top = float(wline.get("top", 0.0))
-                    bottom = float(wline.get("bottom", top))
+                        continue #跳过本轮
+                    top = float(wline.get("top", 0.0)) #上边界
+                    bottom = float(wline.get("bottom", top)) # 下边间
                     in_tbl = any(
                         top >= (tb[1] - 2.0) and bottom <= (tb[3] + 2.0)
                         for tb in table_bboxes
-                    )
+                    ) # 只要落在任意一个表格中 返回True
                     lines.append(
                         PositionedLine(
                             page_num=idx,
@@ -273,7 +273,7 @@ def inspect_pdf_and_clean_blocks(
                             page_height=ph,
                             in_table_bbox=in_tbl,
                         )
-                    )
+                    ) #封存
                 metas.append(
                     PageInspectionMeta(
                         page_num=idx,
@@ -282,35 +282,35 @@ def inspect_pdf_and_clean_blocks(
                         large_bitmap_count=large_bmps,
                         lines=lines,
                     )
-                )
+                )#封存
     except Exception:
         return list(blocks), {}, []
 
     page_label_map, diagram_pages = extract_page_labels_and_diagrams(
         metas, vector_edge_threshold=vector_edge_threshold
-    )
+    ) #根据矢量边数 识别页面标签和图表页
     cleaner = HeaderFooterCleaner()
-    noise_indices = cleaner.detect_noise_line_indices(metas)
+    noise_indices = cleaner.detect_noise_line_indices(metas) #检查噪声
     if not noise_indices:
-        return list(blocks), page_label_map, diagram_pages
+        return list(blocks), page_label_map, diagram_pages #没有才返回
 
-    # Build normalized set of noise lines per page and strip them from non-table blocks
-    noise_norm_by_page: Dict[int, Set[str]] = {}
-    meta_by_page = {m.page_num: m for m in metas}
+    # 如果有 就剔除噪声
+    noise_norm_by_page: Dict[int, Set[str]] = {} # 页码,行索引的集合
+    meta_by_page = {m.page_num: m for m in metas} #元数据的页码
     for pno, lidx in noise_indices:
         page_meta = meta_by_page.get(pno)
         if page_meta and 0 <= lidx < len(page_meta.lines):
             noise_norm_by_page.setdefault(pno, set()).add(
                 normalize_digits_for_repeat(page_meta.lines[lidx].text)
-            )
+            ) #对每个噪声 找到对应的页面检索的元数据 取出改行文本 规范化
     cleaned_blocks: List[object] = []
-    for blk in blocks:
+    for blk in blocks: #循环区块 逐行过滤噪声
         btype = getattr(blk, "block_type", "text")
         pno = int(getattr(blk, "page_num", 0) or 0)
-        has_content = hasattr(blk, "content")
+        has_content = hasattr(blk, "content") #有没有content
         text = str(getattr(blk, "content" if has_content else "text", "") or "")
         noise_set = noise_norm_by_page.get(pno)
-        if btype == "table" or not noise_set or not text:
+        if btype == "table" or not noise_set or not text: # 跳过不需要处理的区块
             cleaned_blocks.append(blk)
             continue
         kept_lines = [
@@ -318,13 +318,13 @@ def inspect_pdf_and_clean_blocks(
             for ln in text.splitlines()
             if classify_safety_severity(ln) is not None
             or normalize_digits_for_repeat(ln) not in noise_set
-        ]
-        new_text = "\n".join(kept_lines).strip()
+        ] #保留关键行和非噪声行
+        new_text = "\n".join(kept_lines).strip() #拼接
         if new_text:
             if has_content:
-                blk.content = new_text  # type: ignore[attr-defined]
+                blk.content = new_text  # type: ignore[attr-defined] #富文本
             else:
-                blk.text = new_text  # type: ignore[attr-defined]
+                blk.text = new_text  # type: ignore[attr-defined] # 普通文本
             cleaned_blocks.append(blk)
 
-    return cleaned_blocks, page_label_map, diagram_pages
+    return cleaned_blocks, page_label_map, diagram_pages #处理后的区块列表 标签映射 图表页集合

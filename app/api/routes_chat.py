@@ -1,4 +1,4 @@
-"""Chat sessions, permission-revalidated encrypted history, SSE streaming Q&A, and user feedback."""
+"""对话会话、经权限验证的加密历史记录、SSE 流式问答以及用户反馈。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ router = APIRouter(tags=["Chat & Feedback"])
 
 
 @router.get("/sessions")
-async def list_sessions(
+async def list_sessions( #查询当前用户50个对话会话
     user: UserContext = Depends(get_current_user),
     pg: PostgresRepository = Depends(get_pg_dep),
 ):
@@ -39,7 +39,7 @@ async def list_sessions(
 
 
 @router.post("/sessions", status_code=201)
-async def create_session(
+async def create_session( #新建一个对话会话
     body: CreateSessionRequest,
     user: UserContext = Depends(get_current_user),
     pg: PostgresRepository = Depends(get_pg_dep),
@@ -49,7 +49,7 @@ async def create_session(
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_session(
+async def delete_session(# 删除自己的对话
     session_id: str,
     user: UserContext = Depends(get_current_user),
     pg: PostgresRepository = Depends(get_pg_dep),
@@ -59,7 +59,7 @@ async def delete_session(
     async with pg.pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "DELETE FROM sessions WHERE session_id = %s AND user_id = %s",
+                "DELETE FROM sessions WHERE session_id = %s AND user_id = %s", #AND ... 防越权删除对话
                 (session_id, user.user_id),
             )
         await conn.commit()
@@ -67,7 +67,7 @@ async def delete_session(
 
 
 @router.get("/sessions/{session_id}/messages")
-async def get_session_messages(
+async def get_session_messages(# 拉取历史消息
     session_id: str,
     request: Request,
     user: UserContext = Depends(get_current_user),
@@ -81,13 +81,13 @@ async def get_session_messages(
 
 
 @router.post("/chat/stream")
-async def chat_stream(
+async def chat_stream( # 核心问答端口 SSE流式回答
     body: ChatStreamRequest,
     request: Request,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_current_user), #先验证登录状态
 ):
-    """SSE streaming endpoint with explicit X-Accel-Buffering: no for Nginx."""
-    assert_can_query_business_rag(user)
+    """针对 Nginx 的 SSE 流式传输端点，需明确设置 `X-Accel-Buffering: no`。"""
+    assert_can_query_business_rag(user) # 第二道门卫 安全审计员不准查业务手册 三员分立
     orchestrator = request.app.state.orchestrator
     generator = orchestrator.stream_answer(
         user=user,
@@ -98,20 +98,20 @@ async def chat_stream(
         narrow_doc_ids=body.narrow_doc_ids or None,
         verification_mode=body.verification_mode,
         image_base64=body.image_base64,
-    )
+    ) # 异步生成器
     return StreamingResponse(
         generator,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # Prevents Nginx from buffering SSE chunks!
+            "X-Accel-Buffering": "no",  #Nginx 有缓存区 攒够一批才转发 NO就是只要有一个就吐一个
         },
-    )
+    ) #把生成器包成HTTP流式响应输出
 
 
 @router.post("/feedback", status_code=201)
-async def submit_feedback(
+async def submit_feedback( # 普通用户提交点赞/点踩反馈
     body: FeedbackCreateRequest,
     user: UserContext = Depends(get_current_user),
     pg: PostgresRepository = Depends(get_pg_dep),
@@ -184,7 +184,7 @@ def _summarize_returned_pages(
 
 
 @router.get("/feedback")
-async def list_feedback(
+async def list_feedback( # 仅限管理员/审计员查看反馈列表
     page: int = Query(1, ge=1),
     page_size: int = Query(30, ge=1, le=100),
     user: UserContext = Depends(

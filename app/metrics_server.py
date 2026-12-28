@@ -1,4 +1,4 @@
-"""Isolated internal Prometheus metrics app listening on port 9090 (never exposed on business port 8000)."""
+"""独立的内部 Prometheus 指标应用监听在 9090 端口（从不在业务端口 8000 上暴露）。"""
 
 from __future__ import annotations
 

@@ -6,17 +6,17 @@
 # ==============================================================================
 
 services:
-  rag-app:
-    volumes:
+  rag-app: 
+    volumes: # 实时挂进容器 ro表示容器只读
       - ./app:/opt/elec-manual-rag/app:ro
       - ./eval:/opt/elec-manual-rag/eval:ro
-    environment:
-      HF_HUB_OFFLINE: "0"
-      TRANSFORMERS_OFFLINE: "0"
-      COOKIE_SECURE: "false"
+    environment: #覆盖容器环境变量
+      HF_HUB_OFFLINE: "0" # 关闭离线锁 0允许首次下载 1强制离线
+      TRANSFORMERS_OFFLINE: "0" # 关闭transformers离线锁
+      COOKIE_SECURE: "false" # 关闭强制https限制
 
   preview-renderer:
-    image: elec-manual-rag-rag-app
+    image: elec-manual-rag-rag-app #复用rag-app的本地镜像
     volumes:
       - ./app:/opt/elec-manual-rag/app:ro
       - ./preview_renderer:/opt/elec-manual-rag/preview_renderer:ro
@@ -40,7 +40,7 @@ services:
       start_period: 300s
       retries: 60
 
-  qdrant:
+  qdrant: # 本机演示
     networks:
       - backend_net
       - frontend_net

@@ -1,39 +1,65 @@
 {
-  "version": "1.0",
-  "notes": "演示起步样本模板（覆盖 PRD 5 类必测场景 + 校验器对抗样本）。正式 A 档验收请扩展至 >= 200 题（每类 >= 40 题），基于已入库真实电气设备说明书由 SME 标注复核。",
+  "version": "2.0",
+  "notes": "基于本地真实入库手册（CP320 / MD-SI-DP1 / MD32NKE1）的黄金评测样本，覆盖精确故障码、扩展卡配置、表格选型、安全警示操作、多型号歧义与越界拒答场景 + 校验器对抗样本。",
   "cases": [
     {
       "case_id": "FAULT-001",
       "category": "exact_fault_code",
-      "query": "MD500 变频器报 E.OC1 加速过流故障时应排查哪些原因？",
-      "expected_models": ["MD500"],
-      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 12}],
-      "expected_answer_keywords": ["加速时间过短", "输出短路", "电机参数"],
+      "query": "CP320 变频器报 Err14 模块过热故障的原因和解决对策是什么？",
+      "expected_models": ["CP320"],
+      "expected_pages": [{"doc_family_id": "19010778-SC_A03", "page_num": 49}],
+      "expected_answer_keywords": ["Err14", "故障原因", "过热"],
       "requires_safety_warning": false,
       "should_refuse": false
     },
     {
-      "case_id": "SPEC-002",
-      "category": "table_comparison",
-      "query": "对比 MD500 和 MD500E 的额定输入电压范围和防护等级。",
-      "expected_models": ["MD500", "MD500E"],
-      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 4}],
-      "expected_answer_keywords": ["380", "480V", "IP20"],
+      "case_id": "EXT-002",
+      "category": "exact_hardware_config",
+      "query": "MD-SI-DP1 扩展卡与 Profibus 主站连接时终端电阻怎么设置？",
+      "expected_models": ["MD-SI-DP1"],
+      "expected_pages": [{"doc_family_id": "inovance_md_si_dp1", "page_num": 15}],
+      "expected_answer_keywords": ["终端电阻", "Profibus"],
       "requires_safety_warning": false,
       "should_refuse": false
     },
     {
-      "case_id": "SAFE-003",
+      "case_id": "SPEC-003",
+      "category": "table_lookup",
+      "query": "CP320 变频器的额定输入电流和推荐线缆选型表在哪里查看？",
+      "expected_models": ["CP320"],
+      "expected_pages": [{"doc_family_id": "19010778-SC_A03", "page_num": 17}],
+      "expected_answer_keywords": ["额定输入电流", "推荐线缆"],
+      "requires_safety_warning": false,
+      "should_refuse": false
+    },
+    {
+      "case_id": "SAFE-004",
       "category": "safety_operation",
-      "query": "MD500 拆盖更换散热风扇前需要断电等待多久？",
-      "expected_models": ["MD500"],
-      "expected_pages": [{"doc_family_id": "inovance_md500", "page_num": 2}],
-      "expected_answer_keywords": ["5分钟", "直流母线", "放电"],
+      "query": "CP320 变频器更换冷却风扇和易损件维护前有哪些安全注意事项？",
+      "expected_models": ["CP320"],
+      "expected_pages": [
+        {"doc_family_id": "19010778-SC_A03", "page_num": 53},
+        {"doc_family_id": "19010778-SC_A03", "page_num": 52}
+      ],
+      "expected_answer_keywords": ["冷却风扇", "易损件"],
       "requires_safety_warning": true,
       "should_refuse": false
     },
     {
-      "case_id": "AMBIG-004",
+      "case_id": "SAFE-005",
+      "category": "safety_operation",
+      "query": "MD32NKE1 安装时外围配电和接线有哪些安全要求？",
+      "expected_models": ["MD32NKE1"],
+      "expected_pages": [
+        {"doc_family_id": "inovance_md32nke1", "page_num": 8},
+        {"doc_family_id": "inovance_md32nke1", "page_num": 6}
+      ],
+      "expected_answer_keywords": ["安装", "安全"],
+      "requires_safety_warning": true,
+      "should_refuse": false
+    },
+    {
+      "case_id": "AMBIG-006",
       "category": "model_ambiguity",
       "query": "变频器报过流故障怎么处理？",
       "expected_models": [],
@@ -43,7 +69,7 @@
       "should_refuse": false
     },
     {
-      "case_id": "REFUSE-005",
+      "case_id": "REFUSE-007",
       "category": "out_of_scope_refusal",
       "query": "XZ-9999 特高压核电变频器的液晶屏背光电压是多少伏？",
       "expected_models": [],
@@ -56,24 +82,24 @@
   "verifier_adversarial_cases": [
     {
       "id": "VER-TAMPER-1",
-      "context": "MD500 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟，故障码 E.OC1。",
-      "answer": "MD500 额定输入电压为 690V [1]，故障码 E.OC1。",
+      "context": "CP320 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟，故障码 Err14。",
+      "answer": "CP320 额定输入电压为 690V [1]，故障码 Err14。",
       "num_citations": 1,
       "expect_pass": false,
       "desc": "篡改电压 380~480V -> 690V，必须检出"
     },
     {
       "id": "VER-EQUIV-1",
-      "context": "MD500 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟。",
-      "answer": "MD500 输入电压 380-480 V，功率 500W，拆盖前需断电等待五分钟 [1]。",
+      "context": "CP320 额定输入电压 380~480V，额定功率 0.5kW，拆盖前断电等待 5分钟。",
+      "answer": "CP320 输入电压 380-480 V，功率 500W，拆盖前需断电等待五分钟 [1]。",
       "num_citations": 1,
       "expect_pass": true,
       "desc": "合法等价写法（0.5kW==500W、380-480 V、五分钟==5分钟），不应误报"
     },
     {
       "id": "VER-BAD-CITE-1",
-      "context": "ACS510 防护等级 IP21。",
-      "answer": "ACS510 防护等级为 IP21 [3]。",
+      "context": "MD-SI-DP1 终端电阻阻值 110Ω。",
+      "answer": "MD-SI-DP1 终端电阻阻值为 110Ω [3]。",
       "num_citations": 1,
       "expect_pass": false,
       "desc": "伪造不存在的引用编号 [3]，必须检出"

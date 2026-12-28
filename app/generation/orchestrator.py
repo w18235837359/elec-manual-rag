@@ -1,4 +1,4 @@
-"""End-to-end online RAG orchestrator: RBAC, CRAG, dual-source pinned warnings, PG concurrency gate, SSE & Trace."""
+"""端到端在线 RAG 编排器：具备 RBAC（基于角色的访问控制）、CRAG（纠错 RAG）、双源置顶警告、PG（PostgreSQL）并发控制、SSE（服务器发送事件）及链路追踪（Trace）功能。"""
 
 from __future__ import annotations
 
@@ -45,11 +45,12 @@ logger = logging.getLogger(__name__)
 
 
 def format_sse(event: str, data: Dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n" # 符合流式需要的格式
 
 
 def decode_and_validate_chat_image(image_base64: str, max_bytes: int = 4 * 1024 * 1024) -> bytes:
-    """Strictly decode base64 chat image and verify PNG/JPEG/WebP magic header (anti-XSS/polyglot)."""
+    #验证是否为真的图片 防止有人把恶意图片改后缀上传
+    """严格解码聊天中的 Base64 格式图片，并验证其是否具备 PNG/JPEG/WebP 的魔数（Magic Header）标识（旨在防范 XSS 攻击及多格式混淆攻击）。"""
     import base64
 
     raw_b64 = (image_base64 or "").strip()
@@ -68,9 +69,9 @@ def decode_and_validate_chat_image(image_base64: str, max_bytes: int = 4 * 1024 
         raise ValueError("仅支持 PNG、JPEG 或 WebP 格式的现场图片。")
     return data
 
-
+# 主类
 class RagOrchestrator:
-    """Coordinates full online Q&A pipeline with strict security, safety warnings, and degradation."""
+    """统筹全流程在线问答环节，并落实严格的安全保障、安全警示及降级机制。"""
 
     def __init__(
         self,
@@ -90,7 +91,7 @@ class RagOrchestrator:
         self._guard = OutboundGuard.from_settings(settings)
 
     async def _analyze_chat_image(self, image_base64: str) -> Dict[str, Any]:
-        """Extract retrieval hints via OCR + VLM hybrid (OCR locks exact codes, VLM understands layout)."""
+        """通过 OCR 与 VLM 混合方式提取检索提示（OCR 用于锁定精确代码，VLM 用于理解布局）。"""
         img_bytes = decode_and_validate_chat_image(image_base64)
         ocr = build_ocr_provider(self.settings, self._guard)
         vlm = build_vlm_provider(self.settings, self._guard)
@@ -98,8 +99,9 @@ class RagOrchestrator:
         ocr_text = ""
         ocr_conf = 0.0
         ocr_engine = ""
-        if not isinstance(ocr, NoopOcrProvider):
+        if not isinstance(ocr, NoopOcrProvider): # 如果不是无操作OCR使用者
             try:
+                
                 res = await recognize_page_with_timeout_and_cache(
                     ocr,
                     img_bytes,
@@ -107,12 +109,12 @@ class RagOrchestrator:
                 )
                 if res.text:
                     ocr_text = res.text[:350]
-                    ocr_conf = res.confidence
-                    ocr_engine = res.engine
+                    ocr_conf = res.confidence # 平均置信度
+                    ocr_engine = res.engine # 谁操作的
             except Exception as exc:
                 logger.warning("Chat image OCR step failed gracefully: %s", exc)
 
-        if not isinstance(vlm, DisabledVlmProvider):
+        if not isinstance(vlm, DisabledVlmProvider): # 如果不是已禁用的VLM使用者
             ctx_hint = (
                 f"现场故障排查实拍照片；OCR已精准识别出图中文字：{ocr_text}"
                 if ocr_text
@@ -125,7 +127,7 @@ class RagOrchestrator:
                     pdf_page_index=1,
                     diagram_index=0,
                     context_hint=ctx_hint,
-                    prompt_override=VLM_CHAT_PHOTO_PROMPT,
+                    prompt_override=VLM_CHAT_PHOTO_PROMPT, #现场故障排查拍照Prompt（防止把状态码臆断成接线端子）
                 )
                 if ocr_text:
                     return {
@@ -154,7 +156,7 @@ class RagOrchestrator:
                     "extracted_hint": "",
                     "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
                 }
-
+        
         if ocr_text:
             return {
                 "status": "ocr_ok",
@@ -169,7 +171,7 @@ class RagOrchestrator:
             "extracted_hint": "",
             "message": "已接收现场图片；当前未启用本地 OCR/VLM 引擎，已按您的文字描述完成检索。",
         }
-
+#主函数
     async def stream_answer(
         self,
         user: UserContext,
@@ -181,7 +183,7 @@ class RagOrchestrator:
         verification_mode: Optional[str] = None,
         image_base64: Optional[str] = None,
     ) -> AsyncIterator[str]:
-        """Yield SSE formatted events adhering to TDD v2.2 contract."""
+        """输出符合 TDD v2.2 契约的 SSE 格式事件。"""
         assert_can_query_business_rag(user)
 
         t_start = time.monotonic()
@@ -190,65 +192,65 @@ class RagOrchestrator:
         v_mode = verification_mode or self.settings.verification_mode
         worker_pid = str(os.getpid())
 
-        # Ensure session exists (owned by current user)
+        # 第一个会话 确保会话存在（归当前用户所有）
         if not session_id:
             sess = await self.pg.create_session(
                 user_id=user.user_id,
                 title=query[:40],
                 selected_models=list(selected_models or []),
-            )
+            ) 
             session_id = sess["session_id"]
 
-        # Load & permission-revalidate historical messages (Anti-Bypass #4!)
+        # 加载并重新验证历史消息的访问权限（防绕过机制 #4！） #旧上下文中有权限更高的内容 如果直接喂给模型 越权 再一次验证权限
         _, allowed_family_ids, _ = await self.pg.get_allowed_doc_ids_and_families(user)
         raw_hist = await self.pg.get_session_messages_raw(session_id, user.user_id)
-        _, llm_safe_history = filter_history_messages_by_access(raw_hist, allowed_family_ids, self.cipher)
+        _, llm_safe_history = filter_history_messages_by_access(raw_hist, allowed_family_ids, self.cipher) 
 
-        # Load device model dictionary for longest-match boundary extraction
+        
         dict_rows = await self.pg.list_device_models_dict()
-        matcher = ModelMatcher.from_dict_rows(dict_rows)
+        matcher = ModelMatcher.from_dict_rows(dict_rows)  # 用户问的是哪个型号
 
-        # Optional V2.2 Field Photo Analysis (OCR / VLM pluggable)
+        # 可选的 V2.2 现场照片分析（支持接入 OCR / VLM）
         image_analysis: Optional[Dict[str, Any]] = None
         effective_query = query
-        if image_base64:
+        if image_base64: # 如果传入图片
             try:
-                image_analysis = await self._analyze_chat_image(image_base64)
-                hint = str(image_analysis.get("extracted_hint") or "").strip()
+                image_analysis = await self._analyze_chat_image(image_base64) # 使用OCR+VLM识图
+                hint = str(image_analysis.get("extracted_hint") or "").strip() # 提取的提示
                 if hint:
-                    effective_query = f"{query}\n[现场图片识图线索] {hint}"
+                    effective_query = f"{query}\n[现场图片识图线索] {hint}" #问题+线索
             except ValueError as exc:
                 image_analysis = {"status": "invalid_image", "engine": "none", "extracted_hint": "", "message": str(exc)}
 
-        # Step 1: Query processing (Turn 1 = zero LLM call!)
+        # Step 1: 查询处理（第 1 轮 = 零次大模型调用！）
         pq = await self.query_processor.process(
-            raw_query=effective_query,
-            history=llm_safe_history,
-            matcher=matcher,
-            selected_models=selected_models,
-        )
+            raw_query=effective_query, # 问题+线索
+            history=llm_safe_history, #安全历史
+            matcher=matcher, # 型号
+            selected_models=selected_models, #已选择的模型
+        )# 把用户的问题+型号等整理成标准格式
         query_path = pq.query_path
-        crag_retried = False
-        effective_brands = list(selected_brands) if selected_brands else list(pq.detected_brands or [])
+        crag_retried = False # 是否触发重试
+        effective_brands = list(selected_brands) if selected_brands else list(pq.detected_brands or []) # 选了品牌就用 没有就识别的
 
-        # Step 2: Pre-retrieval existence & permission guards (prevents blind recall of unrelated manuals!)
+        # Step 2: 检索前进行存在性与权限校验（防止盲目调取无关手册！）
         scoped_doc_ids, _, scoped_doc_meta = await self.pg.get_allowed_doc_ids_and_families(
             user=user,
             narrow_doc_ids=narrow_doc_ids,
             narrow_brands=effective_brands or None,
-        )
+        )# 计算他的权限 是否有权看到文档
 
-        permission_blocked: Optional[Dict[str, Any]] = None
-        missing_doc_reason: Optional[Dict[str, Any]] = None
+        permission_blocked: Optional[Dict[str, Any]] = None # 资料库有 但是用户没权限
+        missing_doc_reason: Optional[Dict[str, Any]] = None # 资料库没有
 
-        # Guard A: Requested/detected brand has zero visible manuals in library
-        if effective_brands and not scoped_doc_ids:
+        # Guard A:所请求/检测到的品牌在资料库中没有任何可见的手册。
+        if effective_brands and not scoped_doc_ids: # 如果品牌有 但是可见手册返回0本
             permission_blocked = await self.pg.check_permission_blocked_brands(
                 requested_brands=effective_brands,
                 allowed_doc_ids=[],
                 disclose_l4=False,
-            )
-            if permission_blocked is None:
+            ) # 核实库中有没有
+            if permission_blocked is None: # 库中没有
                 brand_str = "、".join(effective_brands)
                 missing_doc_reason = {
                     "reason": "DOCUMENT_NOT_FOUND",
@@ -259,16 +261,16 @@ class RagOrchestrator:
                     ),
                 }
 
-        # Guard B: User explicitly asked about an unregistered model code (e.g. XZ-9999) not covered anywhere
-        if permission_blocked is None and missing_doc_reason is None and not pq.detected_models and pq.unregistered_models:
+        # Guard B:用户明确询问了一个未注册且在任何地方均无记录的型号代码（例如 XZ-9999）。
+        if permission_blocked is None and missing_doc_reason is None and not pq.detected_models and pq.unregistered_models:#上面没拦住 也没判未收录 字典也没认出来 但是抓却抓出来野生型号
             permission_blocked = await self.pg.check_permission_blocked_models(
                 requested_models=pq.unregistered_models,
                 allowed_doc_ids=scoped_doc_ids,
                 disclose_l4=False,
-            )
-            if permission_blocked is None:
+            )# 是否是无权限 对L4保密
+            if permission_blocked is None:# 如果不是无权限
                 covered = await self.pg.has_model_or_text_coverage(scoped_doc_ids, pq.unregistered_models)
-                if not covered:
+                if not covered: # 如果查也查不到
                     miss_str = "、".join(pq.unregistered_models)
                     missing_doc_reason = {
                         "reason": "DOCUMENT_NOT_FOUND",
@@ -279,19 +281,19 @@ class RagOrchestrator:
                         ),
                     }
 
-        # Guard C: Registered model in device_model_dict (e.g. MD500 / S7-1200) has zero uploaded manuals
-        if permission_blocked is None and missing_doc_reason is None and pq.detected_models:
+        # Guard C:device_model_dict 中已注册的型号（例如 MD500 / S7-1200）未上传任何手册。
+        if permission_blocked is None and missing_doc_reason is None and pq.detected_models: #AB都没贴封条 但是型号中匹配到了
             req_upper = {m.upper() for m in pq.detected_models}
             visible_model_hit = any(
                 any(dm.upper() in req_upper for dm in (meta.get("device_models") or []))
                 for meta in scoped_doc_meta.values()
-            )
-            if not visible_model_hit:
+            ) #检查能看到的手册 有没有包含这一型号的
+            if not visible_model_hit: # 如果一本也没有
                 permission_blocked = await self.pg.check_permission_blocked_models(
                     requested_models=pq.detected_models,
                     allowed_doc_ids=scoped_doc_ids,
                     disclose_l4=False,
-                )
+                ) # 查是否无权查看
                 if permission_blocked is None:
                     miss_str = "、".join(pq.detected_models)
                     missing_doc_reason = {
@@ -316,31 +318,32 @@ class RagOrchestrator:
                 referenced_doc_family_ids=[],
                 latency_ms=int((time.monotonic() - t_start) * 1000),
                 doc_meta_map=scoped_doc_meta,
-            )
+            )# 前面如果有任一一个封条 直接跳过else 空壳往下传 为了后续可查到谁想看无权文档
         else:
-            # Step 2b: Hybrid retrieval + max-1 CRAG corrective retry (preserving brand/model filters!)
+            # Step 2b:混合检索 + max-1 CRAG 纠正性重试（保留品牌/型号筛选条件！）
             outcome = await self.retriever.retrieve(
                 user=user,
                 query=pq.standalone_query,
                 filter_models=pq.detected_models or None,
                 narrow_doc_ids=narrow_doc_ids,
                 narrow_brands=effective_brands or None,
-            )
+            ) # 交给检索模型 双路召回-RRF融合-Cross_Encoder精排-回PG库捞完整父块
 
-            if not outcome.parents and pq.detected_models:
+            if not outcome.parents and pq.detected_models: # 如果没有父块
                 permission_blocked = await self.pg.check_permission_blocked_models(
                     requested_models=pq.detected_models,
                     allowed_doc_ids=list(outcome.doc_meta_map.keys()),
                     disclose_l4=False,
-                )
+                )# 查看是否是因为无权限
 
             if not outcome.passed_threshold and permission_blocked is None and outcome.doc_meta_map:
+            # 如果精排没过及格线 用户太口语化 不是无权限 权限内确实有文档
                 crag_retried = True
                 query_path = "crag"
                 expanded_q, _ = await self.query_processor.expand_for_crag(
                     pq.standalone_query, pq.detected_models
-                )
-                # CRITICAL SAFETY INVARIANT: Never drop explicit canonical model or brand filter during CRAG retry!
+                ) # 翻译成标准电气术语
+                # CRITICAL SAFETY INVARIANT:在 CRAG 重试过程中，切勿丢弃明确的规范模型或品牌筛选条件！
                 retry_models = pq.detected_models or None
                 outcome = await self.retriever.retrieve(
                     user=user,
@@ -348,9 +351,9 @@ class RagOrchestrator:
                     filter_models=retry_models,
                     narrow_doc_ids=narrow_doc_ids,
                     narrow_brands=effective_brands or None,
-                )
+                ) # 换个专业的问题 再搜索一次
 
-        # Emit meta event immediately
+        # 立即触发元事件
         yield format_sse(
             "meta",
             {
@@ -363,9 +366,9 @@ class RagOrchestrator:
                 "top1_rerank_score": round(outcome.top1_score, 4),
                 "image_analysis": image_analysis,
             },
-        )
+        ) # 当用户输入后 点击发送 立刻前端返回用户发的消息等
 
-        # Save user message early (sensitivity inherits max retrieved sensitivity below for assistant)
+        # 尽早保存用户消息（敏感度继承自下方检索到的最高敏感度，适用于助手）#检索完才知道涉及哪本 密级是多少 怕后面拒答等错误
         await self.pg.save_message(
             session_id=session_id,
             role="user",
@@ -374,27 +377,27 @@ class RagOrchestrator:
             referenced_doc_family_ids=outcome.referenced_doc_family_ids,
             trace_id=trace_id,
             trace_created_at=trace_created_at,
-        )
+        ) # 提前把用户问题存入PG库中 并继承检索命中的最高密集
 
-        # Step 3: Permission-Denied, Missing-Manual, or Low-Relevance Hard Refusal Gate
-        if permission_blocked is not None:
-            SECURITY_BLOCKS_TOTAL.labels(reason="DOCUMENT_ACCESS_DENIED").inc()
-            blocked_str = ", ".join(permission_blocked["blocked_models"])
-            contact = permission_blocked["contact"]
+        # Step 3:权限被拒绝、缺少手册或相关性低的硬性拒绝门
+        if permission_blocked is not None: #存在无权访问的内容
+            SECURITY_BLOCKS_TOTAL.labels(reason="DOCUMENT_ACCESS_DENIED").inc() #上报监控指标 无权访问加一
+            blocked_str = ", ".join(permission_blocked["blocked_models"]) # 取出被拦截的设备
+            contact = permission_blocked["contact"] # 取出联系人的信息
             refusal_msg = (
                 f"暂无权限查阅设备【{blocked_str}】的受控说明书，请联系{contact}申请访问授权。"
             )
             yield format_sse(
-                "refused",
+                "refused", 
                 {
-                    "reason": "PERMISSION_DENIED",
-                    "blocked_models": permission_blocked["blocked_models"],
+                    "reason": "PERMISSION_DENIED",# 无权限
+                    "blocked_models": permission_blocked["blocked_models"], # 被拦住的设备型号列表
                     "contact": contact,
                     "message": refusal_msg,
-                    "top1_score": 0.0,
+                    "top1_score": 0.0, # 没有检索到任何文档 0.0
                 },
-            )
-            total_ms = int((time.monotonic() - t_start) * 1000)
+            )# 推给前端拒答原因
+            total_ms = int((time.monotonic() - t_start) * 1000) #拒答耗时
             msg_id = await self._persist_final(
                 user=user,
                 session_id=session_id,
@@ -403,21 +406,21 @@ class RagOrchestrator:
                 pq=pq,
                 query_path=query_path,
                 outcome=outcome,
-                crag_retried=False,
-                degraded=False,
+                crag_retried=False, # 直接拦住 不让重试
+                degraded=False, # 不是模型故障
                 queued_ms=0,
-                clarify=False,
-                refused=True,
+                clarify=False, # 不是反向澄清
+                refused=True, # 拒答
                 answer=refusal_msg,
                 safety_warnings=[],
                 citations=[],
                 verification_warnings=[],
-                ttft_ms=None,
-                total_ms=total_ms,
-                prompt_tokens=0,
-                completion_tokens=0,
-            )
-            CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc()
+                ttft_ms=None, # 没有模型调用 首次调用None
+                total_ms=total_ms, 
+                prompt_tokens=0, #0消耗
+                completion_tokens=0, 
+            )# 把拒答请求存入PG库中
+            CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc() # 结果=拒答个数
             yield format_sse(
                 "done",
                 {
@@ -427,19 +430,20 @@ class RagOrchestrator:
                     "session_id": session_id,
                     "total_ms": total_ms,
                 },
-            )
+            )# 带上拒答的消息ID和耗时
             return
 
+        # 未被上面Guard拦住，但检索结果分数未达到阈值，没有召回任何可用的父文档
         if missing_doc_reason is not None or not outcome.passed_threshold or not outcome.parents:
-            if missing_doc_reason is not None:
+            if missing_doc_reason is not None: #检测到缺失文档
                 refusal_reason = missing_doc_reason["reason"]
-                refusal_msg = missing_doc_reason["message"]
-            elif not outcome.doc_meta_map:
+                refusal_msg = missing_doc_reason["message"] # 直接使用Guard的拒绝理由
+            elif not outcome.doc_meta_map: # 权限内一本页没可见的手册
                 refusal_reason = "DOCUMENT_NOT_FOUND"
                 refusal_msg = (
                     "当前知识库中暂无您权限范围内的对应电气设备说明书文档，请联系文档管理员（doc_admin）或相关业务人员及时上传更新。"
                 )
-            else:
+            else: # 有手册 但是相关性太低没过阈值
                 refusal_reason = "BELOW_RERANK_THRESHOLD"
                 refusal_msg = (
                     "当前知识库中未检索到与该问题直接相关的说明书依据，系统已拦截低相关性或无关手册召回以防误导。"
@@ -452,8 +456,8 @@ class RagOrchestrator:
                     "message": refusal_msg,
                     "top1_score": round(outcome.top1_score, 4),
                 },
-            )
-            total_ms = int((time.monotonic() - t_start) * 1000)
+            ) # 推给前端拒答原因
+            total_ms = int((time.monotonic() - t_start) * 1000) # 拒答耗时
             msg_id = await self._persist_final(
                 user=user,
                 session_id=session_id,
@@ -466,8 +470,8 @@ class RagOrchestrator:
                 degraded=False,
                 queued_ms=0,
                 clarify=False,
-                refused=True,
-                answer=refusal_msg,
+                refused=True, # 拒答
+                answer=refusal_msg, # 存下拒答话术
                 safety_warnings=[],
                 citations=[],
                 verification_warnings=[],
@@ -475,8 +479,8 @@ class RagOrchestrator:
                 total_ms=total_ms,
                 prompt_tokens=0,
                 completion_tokens=0,
-            )
-            CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc()
+            ) # 把拒答信息和耗时存入PG库中
+            CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc() # 结果=拒答次数
             yield format_sse(
                 "done",
                 {
@@ -486,10 +490,10 @@ class RagOrchestrator:
                     "session_id": session_id,
                     "total_ms": total_ms,
                 },
-            )
+            )# 带上拒答的消息ID和耗时
             return
 
-        # Step 4: Block-level Multi-Model Ambiguity Gate (> 3 distinct models & user didn't specify)
+        # Step 4:块级多模型歧义拦截（涉及 3 个以上不同型号，且用户未明确指定）
         if not pq.detected_models and len(outcome.distinct_block_models) > 3:
             models_list = outcome.distinct_block_models[:8]
             clarify_msg = (
@@ -499,22 +503,22 @@ class RagOrchestrator:
             yield format_sse(
                 "clarify",
                 {"message": clarify_msg, "candidate_models": models_list},
-            )
+            ) # 推给前端拒答消息和候选型号列表
             total_ms = int((time.monotonic() - t_start) * 1000)
             msg_id = await self._persist_final(
                 user=user,
                 session_id=session_id,
                 trace_id=trace_id,
                 trace_created_at=trace_created_at,
-                pq=pq,
-                query_path=query_path,
-                outcome=outcome,
+                pq=pq, # 查询解析结果
+                query_path=query_path, # 查询路径
+                outcome=outcome, #检索结果
                 crag_retried=crag_retried,
                 degraded=False,
                 queued_ms=0,
                 clarify=True,
-                refused=False,
-                answer=clarify_msg,
+                refused=False, # 不是拒答
+                answer=clarify_msg, # 原因存入库中
                 safety_warnings=[],
                 citations=[],
                 verification_warnings=[],
@@ -522,8 +526,8 @@ class RagOrchestrator:
                 total_ms=total_ms,
                 prompt_tokens=0,
                 completion_tokens=0,
-            )
-            CHAT_REQUESTS_TOTAL.labels(outcome="clarify", path=query_path).inc()
+            )# 把拒答请求存入PG库中
+            CHAT_REQUESTS_TOTAL.labels(outcome="clarify", path=query_path).inc() # 结果=拒答请求次数
             yield format_sse(
                 "done",
                 {
@@ -533,10 +537,11 @@ class RagOrchestrator:
                     "session_id": session_id,
                     "total_ms": total_ms,
                 },
-            )
-            return
+            )# 带上拒答的消息ID和耗时
+            return 
 
-        # Step 5: Code-level Dual-Source Safety Warnings (ALWAYS emitted before LLM tokens!)
+        # Step 5:代码级双源安全警告（始终在 LLM Token 输出之前发出！）
+        # 全书通用警告+局部警告 必须在头部输出
         pinned_warnings = self._collect_dual_source_safety_warnings(
             outcome=outcome,
             operation_tags=pq.operation_tags,
@@ -545,32 +550,33 @@ class RagOrchestrator:
         if pinned_warnings["expanded"] or pinned_warnings["collapsed"]:
             yield format_sse("safety_warning", pinned_warnings)
 
-        # Step 6: Emit structured citations (exact page numbers + snippets) & isolate retrieval-only diagram captions
-        gen_parents, _locate_only = partition_chunks_for_rag(outcome.parents)
-        citations, all_context_blocks = format_citations_and_context(outcome.parents)
+        # Step 6:输出结构化引用（包含确切页码及摘录片段），并提取仅用于检索的图表说明文字。
+        gen_parents, _locate_only = partition_chunks_for_rag(outcome.parents) # 可信文本 不可信文本
+        citations, all_context_blocks = format_citations_and_context(outcome.parents) # 给客户看的引用列表
         if gen_parents:
             _, context_blocks = format_citations_and_context(gen_parents)
         else:
-            context_blocks = all_context_blocks[:1]
-        yield format_sse("citations", {"citations": citations})
+            context_blocks = all_context_blocks[:1] # 直接拿第一条作为上下文 以防万一 # 全是不可信或者vlm识图的 也要给模型上下文
+        yield format_sse("citations", {"citations": citations})# 防止ai拿图进行猜测 增加幻觉
 
-        # Step 7: Assemble hard-budgeted prompt (never exceeds LLM_CONTEXT_LENGTH!)
-        grouped_models = (
-            outcome.distinct_block_models
-            if (not pq.detected_models and 2 <= len(outcome.distinct_block_models) <= 3)
-            else None
-        )
-        safety_hint = " ".join(w["text"] for w in pinned_warnings["expanded"][:2])
+        # Step 7:构建严格受限的提示词（绝不超过 LLM_CONTEXT_LENGTH！）
+        if pq.detected_models and 2 <= len(pq.detected_models) <= 3: # 当点名了2-3个型号时 就直接把这些型号传给模型 让模型知道范围
+            grouped_models = list(pq.detected_models)
+        elif not pq.detected_models and 2 <= len(outcome.distinct_block_models) <= 3:
+            grouped_models = outcome.distinct_block_models
+        else:
+            grouped_models = None
+        safety_hint = " ".join(w["text"] for w in pinned_warnings["expanded"][:2]) # 取前两条安全警告作为提示
         budgeted = build_budgeted_messages(
             settings=self.settings,
-            query=pq.standalone_query,
-            history=llm_safe_history,
-            context_blocks=context_blocks,
-            grouped_models=grouped_models,
-            safety_summary_hint=safety_hint,
-        )
+            query=pq.standalone_query,# 用户问题
+            history=llm_safe_history, # 脱敏后的历史对话
+            context_blocks=context_blocks, # 可信上下文
+            grouped_models=grouped_models, # 2-3个不同型号
+            safety_summary_hint=safety_hint, # 安全提示
+        ) #按照硬预算去拼接Prompt 
 
-        # Step 8: Cross-process PG Concurrency Gate + Streaming Generation (or Retrieval-Only Degrade!)
+        # Step 8:跨进程 PG 并发控制门控 + 流式生成（或降级为仅检索模式！）
         queued_events: List[str] = []
 
         async def _on_queued(pos: int) -> None:
@@ -582,11 +588,11 @@ class RagOrchestrator:
                         "message": f"当前推理服务繁忙，您的请求正在排队（第 {pos} 位），超时将自动降级展示原文出处...",
                     },
                 )
-            )
+            ) #并发排队
 
         answer_chunks: List[str] = []
         ttft_ms: Optional[int] = None
-        prompt_tokens = budgeted.estimated_prompt_tokens
+        prompt_tokens = budgeted.estimated_prompt_tokens 
         completion_tokens = 0
         queued_ms = 0
         degraded = False
@@ -595,71 +601,72 @@ class RagOrchestrator:
         try:
             async with self.pg.acquire_llm_slot(
                 user_id=user.user_id, worker_pid=worker_pid, on_queued=_on_queued
-            ) as q_ms:
+            ) as q_ms: # 抢占一个LLM推理的并发槽位 如果排队了就会调用_on_queued
                 for qev in queued_events:
-                    yield qev
-                queued_ms = q_ms
+                    yield qev # 排队事件推给前端
+                queued_ms = q_ms # 并发排队耗时
 
-                async for delta, usage in self.llm.stream_chat(
-                    messages=budgeted.messages,
-                    max_tokens=budgeted.max_output_tokens,
+                async for delta, usage in self.llm.stream_chat( # dalta 每次流式吐出来的一小段新文字
+                    messages=budgeted.messages, # 提示词
+                    max_tokens=budgeted.max_output_tokens, #提示此的最大token数
                 ):
-                    if delta:
-                        if ttft_ms is None:
+                    if delta:# 内容
+                        if ttft_ms is None: # 首字吐时间（TTFT）只计算第一次流式输出的时间
                             ttft_ms = int((time.monotonic() - t_start) * 1000)
                             CHAT_TTFT_SECONDS.labels(path=query_path).observe(ttft_ms / 1000.0)
                         answer_chunks.append(delta)
-                        if v_mode != "strict":
+                        if v_mode != "strict": # 如果不是严格模式 就直接流式输出给前端
                             yield format_sse("token", {"delta": delta})
-                    if usage:
+                    if usage: # 如果有使用量统计信息 就更新prompt_tokens和completion_tokens
                         if usage.get("prompt_tokens"):
                             prompt_tokens = usage["prompt_tokens"]
                         if usage.get("completion_tokens"):
                             completion_tokens = usage["completion_tokens"]
-
+                        #流式接收和流式推出
         except (ConcurrencyQueueTimeoutError, Exception) as exc:
-            # Graceful Retrieval-Only Degradation! Field engineer still gets safety warnings + ranked citations!
+            # 优雅的“仅检索”降级机制！现场工程师仍可获取安全警告及按相关性排序的引用内容！
             degraded = True
             logger.warning("LLM unavailable or queue timeout; degrading to Retrieval-Only: %s", exc)
             degraded_msg = (
                 "当前本地大模型推理繁忙或暂不可用，系统已自动切换为【纯检索降级模式】。"
                 "请直接查阅上方置顶安全警示与下方按相关性排序的原版手册切片及页码。"
             )
-            answer_chunks = [degraded_msg]
+            answer_chunks = [degraded_msg] # 清空之前吐了一半的残缺内容 统一替换成降级提示
             yield format_sse("degraded", {"message": degraded_msg, "reason": type(exc).__name__})
+            # # Step 8b:降级模式下仍然要输出安全警告和引用列表
+        full_answer = "".join(answer_chunks).strip() # 把流式输出的所有片段拼接成完整答案
 
-        full_answer = "".join(answer_chunks).strip()
-
-        # Step 9: Post-Generation Deterministic Citation & Electrical Parameter Verification
+        # Step 9:生成后确定性引用与电气参数验证
+        #生成后校验
         verification_warnings: List[Dict[str, Any]] = []
-        if not degraded:
-            ctx_texts = [p.get("content", "") for p in outcome.parents]
+        if not degraded:# 如果没有降级 就进行验证
+            ctx_texts = [p.get("content", "") for p in outcome.parents] # 获取上下文文本
             report = self.verifier.verify(
                 answer=full_answer,
                 context_texts=ctx_texts,
                 num_citations=len(citations),
                 strict_mode=(v_mode == "strict"),
-            )
-            verification_warnings = report.warnings
-            for w in verification_warnings:
+            ) # 验证答案是否符合上下文和安全规范
+            verification_warnings = report.warnings # 获取验证警告
+            for w in verification_warnings: # 统计验证警告的种类
                 VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
-
-            if report.strict_should_downgrade:
+ 
+            if report.strict_should_downgrade: # 如果严格模式下验证失败 就降级为仅检索模式
                 strict_downgraded = True
                 VERIFIER_WARNINGS_TOTAL.labels(kind="strict_downgrade").inc()
                 full_answer = (
                     "【严格安全模式拦截】模型生成的回复中存在未在召回说明书原文中匹配到的电气数值或非法引用，"
                     "为保障电气操作安全，已拦截生成文本。请直接查看上方安全警示及下方原版手册引用切片。"
                 )
-                yield format_sse("token", {"delta": full_answer})
+                yield format_sse("token", {"delta": full_answer}) # 如果严格模式下验证失败 就直接输出拦截提示
             elif v_mode == "strict":
-                # Strict mode passed verification -> emit buffered verified answer
+                # 严格模式通过验证 -> 输出已缓冲的验证答案
                 yield format_sse("token", {"delta": full_answer})
 
-            yield format_sse("verification", report.to_dict())
+            yield format_sse("verification", report.to_dict()) # 输出验证报告给前端
 
         total_ms = int((time.monotonic() - t_start) * 1000)
-        flat_warnings = pinned_warnings["expanded"] + pinned_warnings["collapsed"]
+        flat_warnings = pinned_warnings["expanded"] + pinned_warnings["collapsed"] # 合并安全警告列表
 
         msg_id = await self._persist_final(
             user=user,
@@ -682,10 +689,10 @@ class RagOrchestrator:
             total_ms=total_ms,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-        )
+        ) # 把最终的答案和相关信息存入PG库中
 
-        final_outcome = "degraded" if degraded else "ok"
-        CHAT_REQUESTS_TOTAL.labels(outcome=final_outcome, path=query_path).inc()
+        final_outcome = "degraded" if degraded else "ok" # 如果降级了 就标记为degraded 否则ok
+        CHAT_REQUESTS_TOTAL.labels(outcome=final_outcome, path=query_path).inc() # 统计最终结果的次数
         yield format_sse(
             "done",
             {
@@ -699,8 +706,7 @@ class RagOrchestrator:
                 "completion_tokens": completion_tokens,
                 "degraded": degraded,
             },
-        )
-
+        ) # 最终输出完成事件给前端 包含消息ID和耗时等信息
     @staticmethod
     def _collect_dual_source_safety_warnings(
         outcome: RetrievalOutcome,
@@ -711,9 +717,9 @@ class RagOrchestrator:
         global_recs: List[SafetyWarningRecord] = []
         seen_docs = set()
 
-        for p in outcome.parents:
+        for p in outcome.parents: # 遍历检索到的父块
             if p.get("has_safety_warning") and p.get("safety_warning_text"):
-                section_recs.append(
+                section_recs.append( 
                     SafetyWarningRecord(
                         severity=p.get("safety_severity") or "WARNING",
                         text=p["safety_warning_text"],
@@ -724,7 +730,7 @@ class RagOrchestrator:
                         file_name=p.get("file_name", ""),
                         page_num=int(p.get("page_start", 1)),
                     )
-                )
+                )# 如果父块有局部安全警告文本 就创建一个SafetyWarningRecord对象 并添加到section_recs列表中
             did = p.get("doc_id", "")
             if did and did not in seen_docs:
                 seen_docs.add(did)
@@ -740,7 +746,7 @@ class RagOrchestrator:
                             file_name=p.get("file_name", ""),
                             page_num=int(gw.get("page_num", 1)),
                         )
-                    )
+                    ) # 如果父块有全局安全警告 就创建一个SafetyWarningRecord对象 并添加到global_recs列表中
 
         return build_pinned_safety_warnings(
             section_warnings=section_recs,
@@ -748,7 +754,7 @@ class RagOrchestrator:
             query_operation_tags=operation_tags,
             target_models=target_models,
             max_non_danger_expanded=3,
-        )
+        ) # 根据局部和全局安全警告记录 构建最终的安全警告列表 并返回一个字典 包含expanded和collapsed两个列表
 
     async def _persist_final(
         self,
@@ -785,7 +791,7 @@ class RagOrchestrator:
             verification_warnings=verification_warnings,
             trace_id=trace_id,
             trace_created_at=trace_created_at,
-        )
+        ) # 把最终的答案和相关信息存入PG库中 返回消息ID
         await self.pg.save_query_trace(
             {
                 "trace_id": trace_id,
@@ -813,5 +819,6 @@ class RagOrchestrator:
                 "answer": answer,
                 "citations": citations,
             }
-        )
+        ) # 把查询trace信息存入PG库中
         return msg_id
+

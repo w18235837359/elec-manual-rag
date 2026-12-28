@@ -1,7 +1,8 @@
-"""Permission-enforced hybrid retriever with Rerank threshold gate and Round-Robin multi-model budgeting."""
+"""具备权限管控的混合检索器，集成重排序（Rerank）阈值门控，并采用轮询（Round-Robin）式多模型资源分配机制。"""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -41,10 +42,9 @@ def select_parents_round_robin(
     max_context_tokens: int,
     grouped_models: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Select parent chunks honoring total context token budget.
+    """选择父块时要考虑总的上下文令牌预算。
 
-    When answering across 2-3 ambiguous models, allocates budget round-robin per model
-    so no single model monopolizes all context slots.
+在回答涉及2-3个有歧义的模型时，按轮流方式分配每个模型的预算，这样就不会有单个模型占用所有的上下文位置。
     """
     if not ranked_parents:
         return []
@@ -59,7 +59,7 @@ def select_parents_round_robin(
             if not selected and tok > max_context_tokens:
                 # Trim single oversized parent safely
                 trimmed = dict(p)
-                ratio = max_context_tokens / max(1, tok)
+                ratio = max_context_tokens / max(1, tok) # 能保留多少进行缩放
                 trimmed["content"] = p["content"][: max(200, int(len(p["content"]) * ratio))]
                 trimmed["token_count"] = max_context_tokens
                 selected.append(trimmed)
@@ -151,8 +151,8 @@ class HybridRetriever:
             user=user,
             narrow_doc_ids=narrow_doc_ids,
             narrow_brands=narrow_brands,
-        )
-        if not allowed_doc_ids:
+        )#查PG库
+        if not allowed_doc_ids:# 没有直接返回最高密级和耗时
             elapsed = int((time.monotonic() - t0) * 1000)
             return RetrievalOutcome(
                 parents=[],
@@ -171,23 +171,56 @@ class HybridRetriever:
         # Step 2: Encode query (Dense via model-service with auto 'query: ' prefix + Electrical Sparse)
         dense_vec = (await self.model_client.embed([query], input_type="query"))[0]
         sparse_vec = self.tokenizer.encode_sparse(query)
+        # 计算出dense语义向量和spars关键词向量
 
-        # Give slightly wider sparse candidate pool when query contains exact fault/terminal codes
-        has_code = self.tokenizer.has_electrical_code(query)
-        target_alias = collection_alias or self.settings.qdrant_prod_alias
-        hits = await self.qdrant.hybrid_search(
-            collection_or_alias=target_alias,
-            allowed_doc_ids=allowed_doc_ids,
-            dense_query=dense_vec,
-            sparse_query=sparse_vec,
-            filter_models=filter_models,
-            dense_limit=20,
-            sparse_limit=25 if has_code else 15,
-            final_limit=self.settings.rerank_top_k,
-            dense_only=dense_only,
-        )
+        # 当查询包含精确的故障/终端代码时，提供稍微更宽的稀疏候选池 RRF融合
+        has_code = self.tokenizer.has_electrical_code(query) # 检查查询是否包含电气代码
+        target_alias = collection_alias or self.settings.qdrant_prod_alias # 目标集合别名
+        is_multi_model_compare = bool(filter_models and 2 <= len(filter_models) <= 3) # 是否进行多型号对比
 
-        # If strict model filter yielded 0 hits, caller (CRAG) may decide to broaden
+        if is_multi_model_compare and filter_models:
+            # 显式多型号对比（2~3个型号）：按型号并行子检索，防止单个高分文档霸占全部候选池！
+            per_model_final = max(5, self.settings.rerank_top_k // len(filter_models)) # 每个型号的最终候选数 至少5条
+            sub_results = await asyncio.gather(
+                *(
+                    self.qdrant.hybrid_search(
+                        collection_or_alias=target_alias,
+                        allowed_doc_ids=allowed_doc_ids,
+                        dense_query=dense_vec,
+                        sparse_query=sparse_vec,
+                        filter_models=[m],# 只锁定这1个型号的文档，避免被其他型号的高分文档挤出Top-K
+                        dense_limit=15,# 每个型号的dense候选数
+                        sparse_limit=18 if has_code else 12,
+                        final_limit=per_model_final,
+                        dense_only=dense_only,
+                    )
+                    for m in filter_models
+                )
+            ) 
+            hits: List[Dict[str, Any]] = [] # 最终候选结果
+            seen_point_ids: Set[str] = set() # 避免不同型号的重复文档被重复加入候选池
+            for sub_hits in sub_results:
+                for h in sub_hits:
+                    pt_id = str(h.get("point_id") or "")
+                    if pt_id and pt_id in seen_point_ids: # 避免存在二次添加
+                        continue
+                    if pt_id:
+                        seen_point_ids.add(pt_id)
+                    hits.append(h)
+        else:
+            hits = await self.qdrant.hybrid_search(
+                collection_or_alias=target_alias,
+                allowed_doc_ids=allowed_doc_ids,
+                dense_query=dense_vec,
+                sparse_query=sparse_vec,
+                filter_models=filter_models,
+                dense_limit=20,
+                sparse_limit=25 if has_code else 15,
+                final_limit=self.settings.rerank_top_k,
+                dense_only=dense_only,
+            ) # 单型号或未指定型号时，直接按整体候选池检索
+
+        # 如果严格的模型过滤没有结果，调用者（CRAG）可能会决定放宽条件
         if not hits:
             elapsed = int((time.monotonic() - t0) * 1000)
             return RetrievalOutcome(
@@ -215,7 +248,7 @@ class HybridRetriever:
             for h in hits
         ]
 
-        # Step 3: Cross-Encoder Reranking (with graceful RRF + calibrated dense-cosine fallback if off or still loading!)
+        # Step 3:精排
         do_rerank = self.settings.enable_rerank if enable_rerank is None else enable_rerank
         rerank_succeeded = False
         reranked_hits: List[Dict[str, Any]] = []
@@ -224,12 +257,12 @@ class HybridRetriever:
 
         if do_rerank:
             try:
-                snippets = [h["snippet"] for h in hits]
+                snippets = [h["snippet"] for h in hits] # 取出候选块的 snippet 文本
                 ranked_pairs = await self.model_client.rerank(query, snippets)
-                for idx, score in ranked_pairs:
+                for idx, score in ranked_pairs: 
                     item = dict(hits[idx])
                     item["rerank_score"] = score
-                    reranked_hits.append(item)
+                    reranked_hits.append(item) # 精排后的候选列表
                 top1_score = float(reranked_hits[0]["rerank_score"]) if reranked_hits else 0.0
                 passed = top1_score >= self.settings.min_rerank_score
                 rerank_succeeded = True
@@ -258,7 +291,7 @@ class HybridRetriever:
                 top1_score = float(reranked_hits[0]["rerank_score"]) if reranked_hits else 0.0
                 passed = bool(reranked_hits)
 
-        RERANK_TOP1_SCORE.observe(top1_score)
+        RERANK_TOP1_SCORE.observe(top1_score) # 
 
         rerank_meta = [
             {
@@ -271,77 +304,106 @@ class HybridRetriever:
             for h in reranked_hits[:8]
         ]
 
-        # Step 4: Deduplicate by parent_id (and collapse same-page text+table duplicates) then hydrate from PG
+        # Step 4:按 parent_id 去重（并合并同页文本+表格的重复部分），然后从 PG 中填充数据
         ordered_parent_ids: List[str] = []
         parent_scores: Dict[str, float] = {}
-        for h in reranked_hits:
-            pid = h["parent_id"]
-            if pid and pid not in parent_scores:
-                ordered_parent_ids.append(pid)
-                parent_scores[pid] = float(h["rerank_score"])
-            if len(ordered_parent_ids) >= 8:
-                break
 
-        parent_map = await self.pg.get_parent_chunks_by_ids(ordered_parent_ids)
+        if is_multi_model_compare and filter_models:
+            # 多型号对比时，先为每个目标型号保底保留精排前 2 个父块，避免被单个高分型号挤出 Top-5
+            per_model_picked: Dict[str, int] = {m.upper(): 0 for m in filter_models} 
+            for h in reranked_hits:# 第一轮扫描后 发保底名额
+                pid = h["parent_id"]
+                if not pid or pid in parent_scores:
+                    continue # 已经收到过这个父块 跳过
+                h_models = {str(m).upper() for m in (h.get("applicable_models") or [])} # 取出这条命中的适用型号集合
+                matched_targets = [tm for tm in per_model_picked if tm in h_models and per_model_picked[tm] < 2] # 命中哪些没有满2个的型号
+                if matched_targets:
+                    ordered_parent_ids.append(pid)# 立刻收录这个父块ID
+                    parent_scores[pid] = float(h["rerank_score"])
+                    for tm in matched_targets:
+                        per_model_picked[tm] += 1 # 对应型号已收数+1
+            for h in reranked_hits:# 保底发完 不够12个 按精排分补满12个
+                pid = h["parent_id"]
+                if pid and pid not in parent_scores:
+                    ordered_parent_ids.append(pid)
+                    parent_scores[pid] = float(h["rerank_score"])
+                if len(ordered_parent_ids) >= 12:
+                    break
+        else: # 常规型号(单型号/无型号) 只取前8个不重复父块
+            for h in reranked_hits:
+                pid = h["parent_id"]
+                if pid and pid not in parent_scores:
+                    ordered_parent_ids.append(pid)
+                    parent_scores[pid] = float(h["rerank_score"])
+                if len(ordered_parent_ids) >= 8:
+                    break
+
+        parent_map = await self.pg.get_parent_chunks_by_ids(ordered_parent_ids) # 从PG中获取父块数据
+        candidate_limit = 9 if is_multi_model_compare else 5# 多型号 对比最多留9个候选父块
         top5_parents: List[Dict[str, Any]] = []
         for pid in ordered_parent_ids:
             if pid not in parent_map:
                 continue
             p = dict(parent_map[pid])
-            # Secondary defense-in-depth permission check against allowed_doc_ids!
-            if p["doc_id"] not in doc_meta_map:
+            # 针对 allowed_doc_ids 的二次防御性权限检查！
+            if p["doc_id"] not in doc_meta_map: # 文档元数据
                 continue
-            # Collapse same-doc same-page near-duplicate text+table parent blocks so distinct pages reach Top-K!
+            # 合并相同文档、同一页的近似重复文本+表格父块，这样不同页面就能达到Top-K！
             if any(
-                ex["doc_id"] == p["doc_id"]
-                and ex["page_start"] == p["page_start"]
-                and _is_near_duplicate_text(ex.get("content", ""), p.get("content", ""), threshold=0.45)
+                ex["doc_id"] == p["doc_id"] # 同一本手册
+                and ex["page_start"] == p["page_start"] # 同一页
+                and _is_near_duplicate_text(ex.get("content", ""), p.get("content", ""), threshold=0.45) # 文字相似度》=45%
                 for ex in top5_parents
             ):
-                continue
-            p["rerank_score"] = parent_scores[pid]
-            top5_parents.append(p)
-            if len(top5_parents) >= 5:
-                break
+                continue # 同一页的近似重复文本父块已经收录过了，跳过
+            p["rerank_score"] = parent_scores[pid] # 记录精排分数
+            top5_parents.append(p) # 收录父块
+            if len(top5_parents) >= candidate_limit:
+                break # 达到候选数量上限，停止收录
 
-        # Compute block-level distinct applicable_models for accurate disambiguation counting
-        distinct_models: List[str] = []
-        max_sens = SensitivityLevel.L1_PUBLIC
-        ref_families: List[str] = []
+        # 计算区块级别的不同 applicable_models 以准确统计歧义
+        distinct_models: List[str] = [] # 覆盖了哪些不重复的型号
+        max_sens = SensitivityLevel.L1_PUBLIC # 最高密级
+        ref_families: List[str] = [] # 参考了哪些文档族ID
 
-        for p in top5_parents[: max(self.settings.top_k_parents, 3)]:
-            for m in p.get("applicable_models") or []:
-                if m not in distinct_models:
-                    distinct_models.append(m)
-            sens = SensitivityLevel(p.get("sensitivity", SensitivityLevel.L1_PUBLIC.value))
-            if SENSITIVITY_RANK[sens] > SENSITIVITY_RANK[max_sens]:
-                max_sens = sens
+        for p in top5_parents[: max(self.settings.top_k_parents, 3)]:  # 只统计最终候选父块的前几个
+            for m in p.get("applicable_models") or []: # 统计适用型号
+                if m not in distinct_models: 
+                    distinct_models.append(m) # 只收录不重复的型号
+            sens = SensitivityLevel(p.get("sensitivity", SensitivityLevel.L1_PUBLIC.value)) # 取出父块的密级
+            if SENSITIVITY_RANK[sens] > SENSITIVITY_RANK[max_sens]: 
+                max_sens = sens# 如果当前父块的密级高于已记录的最高密级，则更新最高密级
             fid = p.get("doc_family_id")
             if fid and fid not in ref_families:
-                ref_families.append(fid)
+                ref_families.append(fid) #
 
-        # Allocate context budget (grouped round-robin if user did not specify model & 2-3 models hit)
-        grouped = distinct_models if (not filter_models and 2 <= len(distinct_models) <= 3) else None
+        # 分配上下文预算（显式对比 2-3 个型号，或未指定型号但命中 2-3 个型号时，均按型号轮询公平分配）
+        if filter_models and 2 <= len(filter_models) <= 3:
+            grouped: Optional[List[str]] = list(filter_models)
+        elif not filter_models and 2 <= len(distinct_models) <= 3:
+            grouped = distinct_models
+        else:
+            grouped = None
         final_parents = select_parents_round_robin(
             ranked_parents=top5_parents,
             max_parents=self.settings.top_k_parents,
             max_context_tokens=self.settings.max_context_tokens,
             grouped_models=grouped,
-        )
+        ) # 平均上下文长度
 
         elapsed_sec = time.monotonic() - t0
         RETRIEVAL_LATENCY_SECONDS.observe(elapsed_sec)
 
         return RetrievalOutcome(
-            parents=final_parents,
-            top5_parents_for_eval=top5_parents,
-            retrieval_meta=retrieval_meta,
-            rerank_meta=rerank_meta,
-            top1_score=top1_score,
-            passed_threshold=passed,
-            distinct_block_models=distinct_models,
-            max_sensitivity=max_sens,
-            referenced_doc_family_ids=ref_families,
-            latency_ms=int(elapsed_sec * 1000),
-            doc_meta_map=doc_meta_map,
+            parents=final_parents, # 最终选出的父块列表
+            top5_parents_for_eval=top5_parents[:5], # 用于评估的前5个父块
+            retrieval_meta=retrieval_meta, # 检索元数据
+            rerank_meta=rerank_meta, # 精排元数据
+            top1_score=top1_score, # 精排的最高分数
+            passed_threshold=passed, # 是否通过阈值门控
+            distinct_block_models=distinct_models, # 不同的适用型号
+            max_sensitivity=max_sens,# 最高密级
+            referenced_doc_family_ids=ref_families, # 参考的文档族ID列表
+            latency_ms=int(elapsed_sec * 1000), #   延迟毫秒数
+            doc_meta_map=doc_meta_map, #  文档元数据映射
         )

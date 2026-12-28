@@ -1,4 +1,4 @@
-"""FastAPI main application entrypoint: single-port API v1 + static Web UI + lifecycle wiring."""
+"""FastAPI 主应用入口：单端口 API v1 + 静态 Web 界面 + 生命周期连接。"""
 
 from __future__ import annotations
 

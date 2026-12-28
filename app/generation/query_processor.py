@@ -85,10 +85,11 @@ class QueryProcessor:
 
         op_tags = detect_operation_tags(raw_query)
 
-        # Turn 1 OR self-contained explicit-model query (switching devices in same chat without pronouns):
+        # Turn 1 OR self-contained explicit-model query (switching devices in same chat without pronouns,
+        # including unregistered wild model codes like XZ-9999 so Guard B catches them cleanly):
         # Skip LLM multi-turn rewrite to guarantee 0ms overhead and prevent cross-device history contamination!
         has_followup_ref = any(tok in raw_query for tok in _FOLLOWUP_REFERENCE_TERMS)
-        if not history or (direct_models and not has_followup_ref):
+        if not history or ((direct_models or unreg_models) and not has_followup_ref):
             return ProcessedQuery(
                 raw_query=raw_query,
                 standalone_query=raw_query,

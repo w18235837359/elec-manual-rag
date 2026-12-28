@@ -2,7 +2,7 @@
 
 Running models in a dedicated single-process container prevents multi-worker rag-app
 from duplicating memory/VRAM and enables independent CPU/GPU placement:
-  - A-profile (A10 24GB): EMBEDDING_DEVICE=cpu, RERANKER_DEVICE=cuda (or dedicated GPU 1)
+  - A-profile : EMBEDDING_DEVICE=cpu, RERANKER_DEVICE=cuda (or dedicated GPU 1)
   - B-profile (RTX 3060 6GB): EMBEDDING_DEVICE=cpu, RERANKER_DEVICE=cpu (0 GB VRAM)
 """
 
@@ -42,7 +42,7 @@ def _needs_e5_prefix(model_name: str) -> bool:
 
 def format_text_for_embedding(text: str, input_type: Literal["query", "passage"], model_name: str) -> str:
     """Apply mandatory 'query: ' / 'passage: ' prefixes for multilingual-e5 models."""
-    if _needs_e5_prefix(model_name):
+    if _needs_e5_prefix(model_name): # 检查模型是否为E5系列模型，如果是，则根据输入类型添加前缀 防止重复添加
         prefix = "query: " if input_type == "query" else "passage: "
         if not text.startswith(prefix):
             return prefix + text
@@ -50,7 +50,7 @@ def format_text_for_embedding(text: str, input_type: Literal["query", "passage"]
 
 
 def sigmoid(x: float) -> float:
-    """Numerically stable sigmoid mapping raw Cross-Encoder logits to (0, 1)."""
+    """数值稳定的 sigmoid 函数，将原始 Cross-Encoder 的 logits 映射到 (0, 1) 之间。"""
     if x >= 0:
         z = math.exp(-x)
         return 1.0 / (1.0 + z)
@@ -59,7 +59,7 @@ def sigmoid(x: float) -> float:
 
 
 def _resolve_local_model_dir(model_name: str) -> Optional[str]:
-    """Return pre-fetched local model directory (e.g. from ModelScope) if complete on disk."""
+    """如果本地磁盘上完整，返回预先获取的本地模型目录（例如来自 ModelScope）。"""
     safe = model_name.replace("/", "--")
     cand = os.path.join(os.getenv("HF_HOME", "/models/hf_cache"), "local_models", safe)
     if os.path.isfile(os.path.join(cand, "config.json")) and (
@@ -114,8 +114,8 @@ async def lifespan(_: FastAPI):
             local_files_only=False,
         )
 
-    _state["embedder"] = embedder
-    _state["tokenizer"] = getattr(embedder, "tokenizer", None)
+    _state["embedder"] = embedder # 常驻内存 存进全局变量
+    _state["tokenizer"] = getattr(embedder, "tokenizer", None) # 分词器常驻
 
     if ENABLE_RERANK:
         rr_target = _resolve_local_model_dir(RERANKER_MODEL_NAME) or RERANKER_MODEL_NAME
@@ -126,7 +126,7 @@ async def lifespan(_: FastAPI):
                 local_files_only=True,
                 max_length=512,
             )
-            _state["reranker"] = reranker
+            _state["reranker"] = reranker # 有缓存直接装进内存常驻
             _state["reranker_status"] = "ready"
         except Exception as exc:
             if HF_OFFLINE:
@@ -137,9 +137,9 @@ async def lifespan(_: FastAPI):
                 _state["reranker_status"] = "loading"
                 threading.Thread(target=_load_reranker_background, daemon=True).start()
     else:
-        _state["reranker_status"] = "disabled"
+        _state["reranker_status"] = "disabled" 
     yield
-    _state.clear()
+    _state.clear() # 只要不关机 一直停在这里
 
 
 app = FastAPI(title="Elec-RAG Model Service", version="1.0.0", lifespan=lifespan)
@@ -204,13 +204,14 @@ async def embed(req: EmbedRequest):
     embedder = _state.get("embedder")
     if embedder is None:
         raise HTTPException(status_code=503, detail="Embedding model unavailable")
+    
     prepared = [format_text_for_embedding(t, req.input_type, EMBEDDING_MODEL_NAME) for t in req.texts]
     vecs = embedder.encode(prepared, normalize_embeddings=True, show_progress_bar=False)
     as_list = vecs.tolist()
     return EmbedResponse(
         model=EMBEDDING_MODEL_NAME,
-        dim=len(as_list[0]) if as_list else 0,
-        vectors=as_list,
+        dim=len(as_list[0]) if as_list else 0, # 维度的向量
+        vectors=as_list, # 向量维度列表
     )
 
 
@@ -221,14 +222,14 @@ async def rerank(req: RerankRequest):
         raise HTTPException(status_code=503, detail="Reranker model unavailable")
     import torch
 
-    pairs = [(req.query, doc[: req.max_doc_chars]) for doc in req.documents]
+    pairs = [(req.query, doc[: req.max_doc_chars]) for doc in req.documents] # 问题 文档
     # Use Identity activation_fn so sentence-transformers v3+ returns raw logits (avoid double-sigmoid!)
     logits = reranker.predict(pairs, show_progress_bar=False, activation_fn=torch.nn.Identity())
     items = [
         RerankScoreItem(index=i, raw_logit=float(val), score=sigmoid(float(val)))
         for i, val in enumerate(logits)
-    ]
-    items.sort(key=lambda item: item.score, reverse=True)
+    ] # 原始下表 原始分数
+    items.sort(key=lambda item: item.score, reverse=True) # 归一化后的分数从高到低
     return RerankResponse(model=RERANKER_MODEL_NAME, results=items)
 
 

@@ -1,4 +1,4 @@
-"""Versioned industrial electrical tokenizer producing deterministic sparse BM25 vectors for Qdrant."""
+"""工业级、支持版本管理的电气领域分词器，可为 Qdrant 生成确定性的稀疏 BM25 向量。"""
 
 from __future__ import annotations
 
@@ -53,7 +53,8 @@ _STOPWORDS: Set[str] = {
 def token_to_sparse_index(token: str) -> int:
     """Deterministic 31-bit hash mapping a token string to a Qdrant sparse vector dimension."""
     digest = hashlib.blake2b(token.encode("utf-8"), digest_size=4).digest()
-    return int.from_bytes(digest, byteorder="big", signed=False) % SPARSE_HASH_SPACE
+    # 高位在前 低位在后 无符号 取模的整数编号
+    return int.from_bytes(digest, byteorder="big", signed=False) % SPARSE_HASH_SPACE 
 
 
 class ElectricalTokenizer:
@@ -131,16 +132,16 @@ class ElectricalTokenizer:
             return [], []
 
         tf_counts = Counter(tokens)
-        index_weights: Dict[int, float] = {}
-        for tok, count in tf_counts.items():
-            idx = token_to_sparse_index(tok)
-            prev_tok = self._seen_hash_to_token.get(idx)
+        index_weights: Dict[int, float] = {}# 编号权重
+        for tok, count in tf_counts.items(): 
+            idx = token_to_sparse_index(tok) # 整数编号
+            prev_tok = self._seen_hash_to_token.get(idx) # 查看是否有哈希冲突
             if prev_tok is None:
-                self._seen_hash_to_token[idx] = tok
+                self._seen_hash_to_token[idx] = tok # 记录第一次出现的编号
             elif prev_tok != tok:
                 self.collision_count += 1
-            weight = 1.0 + math.log(count)
-            index_weights[idx] = index_weights.get(idx, 0.0) + weight
+            weight = 1.0 + math.log(count) #对数计算词频
+            index_weights[idx] = index_weights.get(idx, 0.0) + weight # 编号权重
 
         sorted_items = sorted(index_weights.items())
         return [k for k, _ in sorted_items], [round(v, 4) for _, v in sorted_items]

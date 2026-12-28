@@ -140,12 +140,13 @@ class LocalRapidOcrProvider(OcrProvider):
             from rapidocr_onnxruntime import RapidOCR
 
             cls._shared_engine = RapidOCR()
-        return cls._shared_engine
+        return cls._shared_engine # 常驻内存 存进类变量 共用
 
     async def recognize_page(
         self,
         image_bytes: bytes,
         confidence_threshold: float = 0.80,
+        
     ) -> OcrResult:
         def _run_sync() -> OcrResult:
             import io
@@ -158,13 +159,13 @@ class LocalRapidOcrProvider(OcrProvider):
             lines: List[str] = []
             confs: List[float] = []
             for item in result or []:
-                if len(item) >= 3:
+                if len(item) >= 3: # 坐标 文本 置信度
                     txt = str(item[1] or "").strip()
                     sc = float(item[2] or 0.0)
                     if txt:
                         lines.append(txt)
                         confs.append(sc)
-            avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0
+            avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0 # OCR扫描一行一行 但是判断要判断一整页
             return OcrResult(
                 text="\n".join(lines),
                 confidence=avg_conf,
@@ -212,7 +213,7 @@ class HttpOcrProvider(OcrProvider):
 
 
 def compute_page_image_sha256(image_bytes: bytes) -> str:
-    """Stable SHA-256 fingerprint for cross-version page OCR caching."""
+    """计算哈希值 用于缓存"""
     return hashlib.sha256(image_bytes).hexdigest()
 
 
@@ -223,18 +224,22 @@ async def recognize_page_with_timeout_and_cache(
     confidence_threshold: float = 0.80,
     timeout_sec: float = DEFAULT_OCR_PAGE_TIMEOUT_SEC,
 ) -> OcrResult:
-    """Run per-page OCR with SHA-256 cross-version cache & hard timeout fallback (never stalls batch)."""
+    """对各页面执行OCR 采用跨版本缓存和超时回退"""
+    # 如果同一张图命中缓存 就直接返回缓存结果
     digest = compute_page_image_sha256(image_bytes)
     if cache is not None and digest in cache:
         return cache[digest]
     try:
+        # 调用OCR识别
         res = await asyncio.wait_for(
             provider.recognize_page(image_bytes, confidence_threshold=confidence_threshold),
             timeout=timeout_sec,
         )
+    #超时不报错 优雅返回空文本
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("Single-page OCR timed out after %.1fs; falling back to diagram-only.", timeout_sec)
         res = OcrResult(text="", confidence=0.0, engine="ocr_timeout_fallback", chunk_type="ocr_low_conf")
+    # 只有没有超时的才写进缓存
     if cache is not None and res.engine != "ocr_timeout_fallback":
         cache[digest] = res
     return res
@@ -264,7 +269,7 @@ class VlmCaptionProvider(abc.ABC):
         context_hint: str = "",
         prompt_override: Optional[str] = None,
     ) -> DiagramCaptionResult:
-        """Generate a retrieval-only diagram caption strictly tagged `diagram_caption`."""
+        """"""
 
     @asynccontextmanager
     async def cold_load_session(self) -> AsyncIterator["VlmCaptionProvider"]:
@@ -364,17 +369,17 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
 
         # Normalize & downscale (max side <= 768px) to JPEG for LM Studio compatibility and 3x faster vision encoding
         mime = "image/jpeg"
-        send_bytes = image_bytes
+        send_bytes = image_bytes # 二进制内容
         try:
             from PIL import Image
 
             pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
             max_side = 768
             if max(pil.width, pil.height) > max_side:
-                pil.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                pil.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)# 重采样算法
             buf = io.BytesIO()
             pil.save(buf, format="JPEG", quality=85, optimize=True)
-            send_bytes = buf.getvalue()
+            send_bytes = buf.getvalue() 
             mime = "image/jpeg"
         except Exception:
             if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -388,13 +393,13 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
             user_prompt = f"{user_prompt}\n页面上下文参考：{context_hint[:200]}"
 
         async with httpx.AsyncClient(timeout=self.timeout_sec, trust_env=False) as client:
-            if self.provider == "ollama":
+            if self.provider == "ollama": # 主要为了开销 参数 返回格式 请求地址都不一样
                 resp = await client.post(
                     f"{self.base_url}/api/chat",
                     json={
                         "model": self.model_name,
                         "stream": False,
-                        "keep_alive": "2m",
+                        "keep_alive": "2m",# 常驻时间
                         "options": {"temperature": 0.0, "num_predict": 220},
                         "messages": [
                             {"role": "user", "content": user_prompt, "images": [b64]},
@@ -439,12 +444,12 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
         prefixed = f"[AI 生成图注·仅用于定位原图] {raw_text}" if raw_text else "[AI 生成图注·仅用于定位原图] 电气示意图"
         return DiagramCaptionResult(
             doc_id=doc_id,
-            pdf_page_index=pdf_page_index,
-            diagram_index=diagram_index,
+            pdf_page_index=pdf_page_index, # 第几页
+            diagram_index=diagram_index, # 第几张图
             caption_text=prefixed,
             vlm_model=self.model_name,
             chunk_type="diagram_caption",
-            retrieval_only=True,
+            retrieval_only=True, # 仅用于定位
         )
 
 
@@ -496,7 +501,7 @@ async def resolve_page_three_tier(
     - Tier 3 (VLM fallback): when OCR yields empty/low-confidence text (e.g. pure wiring schematic),
       passes image + any OCR snippets as `context_hint` into VLM (`diagram_caption`, retrieval-only).
     """
-    if not should_trigger_ocr(native_text, min_native_chars=min_native_chars):
+    if not should_trigger_ocr(native_text, min_native_chars=min_native_chars): #原生文本够多（返回不稀疏） 直接返回原文本
         return ThreeTierPageResult(
             page_num=page_num,
             text=native_text.strip(),
@@ -507,7 +512,7 @@ async def resolve_page_three_tier(
     img_bytes: Optional[bytes] = None
     ocr_res: Optional[OcrResult] = None
 
-    if not isinstance(ocr_provider, NoopOcrProvider):
+    if not isinstance(ocr_provider, NoopOcrProvider): #有OCR能力 才渲染调用OCR
         img_bytes = render_image_fn(page_num, OCR_RENDER_DPI)
         ocr_res = await recognize_page_with_timeout_and_cache(
             ocr_provider,
@@ -516,8 +521,8 @@ async def resolve_page_three_tier(
             confidence_threshold=ocr_confidence_threshold,
             timeout_sec=ocr_timeout_sec,
         )
-        if ocr_res.text and ocr_res.chunk_type == "text":
-            return ThreeTierPageResult(
+        if ocr_res.text and ocr_res.chunk_type == "text": #当OCR_res.text非空 识别的类型是文本不是其他类型
+            return ThreeTierPageResult( #返回 如果不满足 就留着给后面VLM提示或兜底
                 page_num=page_num,
                 text=ocr_res.text,
                 source_modality="ocr_high_conf",
@@ -525,8 +530,8 @@ async def resolve_page_three_tier(
                 ocr_confidence=ocr_res.confidence,
             )
 
-    if not isinstance(vlm_provider, DisabledVlmProvider):
-        if img_bytes is None:
+    if not isinstance(vlm_provider, DisabledVlmProvider): # 当VLM没有被禁用
+        if img_bytes is None: #如果前面没有渲染过 这里渲染一次 避免重复渲染
             img_bytes = render_image_fn(page_num, OCR_RENDER_DPI)
         ocr_hint = f"OCR识别参考文字：{ocr_res.text[:200]}" if (ocr_res and ocr_res.text) else ""
         try:
@@ -536,12 +541,12 @@ async def resolve_page_three_tier(
                 pdf_page_index=page_num,
                 diagram_index=0,
                 context_hint=ocr_hint,
-            )
+            )# 接收返回值
             combined = (
                 f"{cap.caption_text}\n[OCR辅助编号] {ocr_res.text[:200]}"
                 if (ocr_res and ocr_res.text)
                 else cap.caption_text
-            )
+            ) #成功拼接
             return ThreeTierPageResult(
                 page_num=page_num,
                 text=combined,
@@ -550,9 +555,9 @@ async def resolve_page_three_tier(
                 ocr_confidence=ocr_res.confidence if ocr_res else None,
             )
         except Exception as exc:
-            logger.warning("Tier-3 VLM fallback failed on page %s: %s", page_num, exc)
+            logger.warning("Tier-3 VLM fallback failed on page %s: %s", page_num, exc) #抛出异常 继续执行
 
-    if ocr_res and ocr_res.text:
+    if ocr_res and ocr_res.text: #返回低值信度OCR
         return ThreeTierPageResult(
             page_num=page_num,
             text=ocr_res.text,
@@ -561,7 +566,7 @@ async def resolve_page_three_tier(
             ocr_confidence=ocr_res.confidence,
         )
 
-    return ThreeTierPageResult(
+    return ThreeTierPageResult( #全失败 返回原生文本
         page_num=page_num,
         text=(native_text or "").strip(),
         source_modality="native",

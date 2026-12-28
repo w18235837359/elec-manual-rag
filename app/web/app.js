@@ -363,6 +363,8 @@ function applyRoleVisibility(user) {
   document.getElementById("approvals-card").classList.toggle("hidden", !(isSuper || isSysOrSec || isAuditor));
   document.getElementById("grant-create-section").classList.toggle("hidden", user.role !== "sec_admin");
   document.getElementById("feedback-card").classList.toggle("hidden", !canViewFeedbackBoard(user.role));
+  const evalRunControls = document.getElementById("eval-run-controls");
+  if (evalRunControls) evalRunControls.classList.toggle("hidden", !isDocAdmin);
 
   populateRoleSelect(
     document.getElementById("create-user-role"),
@@ -395,7 +397,7 @@ function switchTab(tabName) {
     loadTraces();
     if (canViewFeedbackBoard(state.user?.role)) loadFeedback();
   }
-  if (tabName === "flywheel") loadEvalFlywheel();
+  if (tabName === "flywheel") { loadEvalRuns(); loadEvalFlywheel(); }
   if (tabName === "users") { loadDepartments(); loadUsers(); loadApprovals(); }
   if (tabName === "audit") loadAuditLogs();
 }
@@ -2189,6 +2191,188 @@ initSession();
 
 
 // ==================== Encrypted Evaluation Flywheel Tab ====================
+let cachedEvalRuns = [];
+
+function fmtPct(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
+  return `${(Number(v) * 100).toFixed(1)}%`;
+}
+
+function fmtNum(v, digits = 3) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
+  return Number(v).toFixed(digits);
+}
+
+function renderEvalMetricCard(label, valueText, subText, ok, pctWidth) {
+  const badgeCls = ok ? "badge-ok" : "badge-l4";
+  const badgeTxt = ok ? "达标" : "未达标";
+  const barW = Math.max(0, Math.min(100, Math.round(Number(pctWidth || 0))));
+  const barBg = ok
+    ? "linear-gradient(90deg, #0ea5e9, #10b981)"
+    : "linear-gradient(90deg, #f59e0b, #ef4444)";
+  const valFontSize = String(valueText).length > 8 ? "19px" : "24px";
+  return `<div class="kpi-card" style="display:flex;flex-direction:column;justify-content:space-between;">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;min-height:36px;">
+      <span class="kpi-label" style="line-height:1.35;">${escapeHtml(label)}</span>
+      <span class="badge ${badgeCls}" style="font-size:10.5px;padding:2px 7px;white-space:nowrap;flex-shrink:0;">${badgeTxt}</span>
+    </div>
+    <div>
+      <div class="kpi-val" style="font-size:${valFontSize};white-space:nowrap;line-height:1.25;">${escapeHtml(valueText)}</div>
+      <div class="score-bar-track" style="margin:8px 0 6px;">
+        <div class="score-bar-fill" style="width:${barW}%;background:${barBg};"></div>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
+    </div>
+  </div>`;
+}
+
+function renderEvalRunOverview(run, showDetails = false) {
+  const kpiRow = document.getElementById("eval-kpi-row");
+  const banner = document.getElementById("eval-kpi-banner");
+  const detWrap = document.getElementById("eval-case-details-wrap");
+  const detTitle = document.getElementById("eval-case-details-title");
+  const detTable = document.getElementById("eval-case-details-table");
+  if (!kpiRow || !banner) return;
+
+  if (!run) {
+    banner.classList.add("hidden");
+    kpiRow.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--muted);padding:18px;border:1px dashed var(--border-strong);border-radius:10px;">
+      暂无评测记录。点击右上角「▶ 一键运行评测」或在命令行执行 <code>python eval/run_ablation.py</code> 后，此处将实时展示 Recall@5、Context Recall@3、MRR@5 与准确率指标。
+    </div>`;
+    if (detWrap) detWrap.classList.add("hidden");
+    return;
+  }
+
+  const s = run.summary_metrics || {};
+  const r5 = Number(s.recall_at_5 ?? 0);
+  const r3 = Number(s.context_recall_at_3 ?? 0);
+  const mrr = Number(s.mrr_at_5 ?? 0);
+  const modelAcc = Number(s.model_accuracy ?? 0);
+  const safetyRet = Number(s.safety_warning_retention ?? 0);
+  const refAcc = Number(s.refusal_accuracy ?? 0);
+  const frr = Number(s.false_refusal_rate ?? 0);
+  const vTpr = Number(s.verifier_tpr ?? 0);
+  const vFpr = Number(s.verifier_fpr ?? 0);
+  const passed = Boolean(run.passed_acceptance ?? s.passed_acceptance);
+  const failedGates = Array.isArray(s.failed_gates) ? s.failed_gates : [];
+  const srcLabel = (run.config_snapshot && run.config_snapshot.source) || "-";
+  const caseCnt = s.case_count ?? (Array.isArray(run.case_details) ? run.case_details.length : "-");
+
+  banner.classList.remove("hidden");
+  const bannerCls = passed ? "verify-banner ok" : "safety-banner warning";
+  const modeLabel = run.mode === "fixed_baseline_dense_only" ? "对照组：纯向量 Baseline" : "生产组：混合检索 + Rerank";
+  const gatesHtml = passed
+    ? `全部验收门禁通过（<code>${escapeHtml(run.run_id)}</code> · ${escapeHtml(modeLabel)} · 数据源 <code>${escapeHtml(srcLabel)}</code> · ${escapeHtml(caseCnt)} 题）`
+    : `<b>存在未达标门禁：</b>${failedGates.map((g) => `<code>${escapeHtml(g)}</code>`).join(" · ")} （<code>${escapeHtml(run.run_id)}</code> · ${escapeHtml(modeLabel)}）`;
+  banner.innerHTML = `<div class="${bannerCls}" style="display:block;padding:10px 12px;border-radius:9px;font-size:12.5px;line-height:1.6;">
+    ${passed ? "✅ " : "⚠️ "}${gatesHtml}
+  </div>`;
+
+  kpiRow.innerHTML = [
+    renderEvalMetricCard("Recall@5（页级召回率）", fmtPct(r5), "PRD 验收门槛 ≥ 90.0%", r5 >= 0.9, r5 * 100),
+    renderEvalMetricCard("Context Recall@3（上下文召回）", fmtPct(r3), "PRD 验收门槛 ≥ 88.0%", r3 >= 0.88, r3 * 100),
+    renderEvalMetricCard("MRR@5（首命中倒数排名）", fmtNum(mrr, 3), "PRD 验收门槛 ≥ 0.800", mrr >= 0.8, mrr * 100),
+    renderEvalMetricCard("防串台准确率 / 安全警示保留", `${fmtPct(modelAcc)} / ${fmtPct(safetyRet)}`, "门槛：型号 ≥ 98% · 警示 = 100%", modelAcc >= 0.98 && safetyRet >= 1.0, modelAcc * 100),
+    renderEvalMetricCard("拒答准确率 / 误拒率 (FRR)", `${fmtPct(refAcc)} / ${fmtPct(frr)}`, "门槛：拒答 ≥ 95% · 误拒 ≤ 5%", refAcc >= 0.95 && frr <= 0.05, refAcc * 100),
+    renderEvalMetricCard("校验器抓错率 TPR / 误报 FPR", `${fmtPct(vTpr)} / ${fmtPct(vFpr)}`, "门槛：TPR ≥ 95% · FPR ≤ 5%", vTpr >= 0.95 && vFpr <= 0.05, vTpr * 100),
+  ].join("");
+
+  if (detWrap && detTable && detTitle) {
+    const details = Array.isArray(run.case_details) ? run.case_details : [];
+    if (showDetails && details.length) {
+      detWrap.classList.remove("hidden");
+      detTitle.textContent = `逐题命中明细 · ${run.run_id}（共 ${details.length} 题）`;
+      const hitBadge = (v) =>
+        v === null || v === undefined
+          ? `<span style="color:var(--muted);">-</span>`
+          : v
+            ? `<span class="badge badge-ok">命中</span>`
+            : `<span class="badge badge-l4">未中</span>`;
+      const dRows = details
+        .map(
+          (d) => `<tr>
+          <td><code>${escapeHtml(d.case_id)}</code></td>
+          <td><span class="badge">${escapeHtml(d.category || "-")}</span></td>
+          <td style="max-width:260px;">${escapeHtml(d.query || "-")}</td>
+          <td>${hitBadge(d.recall_at_5_hit)}</td>
+          <td>${hitBadge(d.context_recall_at_3_hit)}</td>
+          <td><code>${fmtNum(d.mrr_at_5, 3)}</code></td>
+          <td>${hitBadge(d.model_match_ok)}</td>
+          <td>${d.should_refuse ? (d.refused ? `<span class="badge badge-ok">正确拒答</span>` : `<span class="badge badge-l4">漏拒答</span>`) : (d.refused ? `<span class="badge badge-l4">误拒答</span>` : `<span class="badge badge-ok">正常放行</span>`)}</td>
+          <td><code>${fmtNum(d.top1_score, 4)}</code></td>
+          <td><code>${escapeHtml((d.returned_pages || []).join(", ") || "-")}</code></td>
+        </tr>`
+        )
+        .join("");
+      detTable.innerHTML = `<table class="data-table">
+        <thead><tr><th>用例ID</th><th>类别</th><th>问题</th><th>R@5</th><th>CR@3</th><th>MRR@5</th><th>型号</th><th>拒答状态</th><th>Top1分</th><th>返回页码</th></tr></thead>
+        <tbody>${dRows}</tbody>
+      </table>`;
+    } else {
+      detWrap.classList.add("hidden");
+    }
+  }
+}
+
+async function loadEvalRuns(preferredRunId = null, showDetails = false) {
+  const wrap = document.getElementById("eval-runs-table-wrap");
+  const errEl = document.getElementById("eval-runs-err");
+  if (!wrap) return;
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  wrap.innerHTML = `<div style="color:var(--muted);padding:16px;text-align:center;">正在加载召回率与准确率评测记录...</div>`;
+  try {
+    const resp = await apiFetch("/eval/runs?limit=20");
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      throw new Error(j?.error?.message || `加载评测记录失败（HTTP ${resp.status}）`);
+    }
+    const data = await resp.json();
+    cachedEvalRuns = data.items || [];
+    const activeRun =
+      (preferredRunId && cachedEvalRuns.find((r) => r.run_id === preferredRunId)) ||
+      cachedEvalRuns[0] ||
+      null;
+    renderEvalRunOverview(activeRun, showDetails);
+
+    const rows = cachedEvalRuns
+      .map((r) => {
+        const s = r.summary_metrics || {};
+        const passed = Boolean(r.passed_acceptance ?? s.passed_acceptance);
+        const ts = String(r.created_at || "").slice(0, 19).replace("T", " ");
+        const src = (r.config_snapshot && r.config_snapshot.source) || "-";
+        return `<tr>
+          <td><code>${escapeHtml(r.run_id)}</code></td>
+          <td><code>${escapeHtml(r.mode)}</code><div style="font-size:11px;color:var(--muted);">${escapeHtml(r.collection_name)} · ${escapeHtml(src)}</div></td>
+          <td><b>${fmtPct(s.recall_at_5)}</b></td>
+          <td>${fmtPct(s.context_recall_at_3)}</td>
+          <td><code>${fmtNum(s.mrr_at_5, 3)}</code></td>
+          <td>${fmtPct(s.model_accuracy)}</td>
+          <td>${fmtPct(s.safety_warning_retention)}</td>
+          <td>${fmtPct(s.refusal_accuracy)} / ${fmtPct(s.false_refusal_rate)}</td>
+          <td>${fmtPct(s.verifier_tpr)} / ${fmtPct(s.verifier_fpr)}</td>
+          <td><span class="badge ${passed ? "badge-ok" : "badge-l4"}">${passed ? "PASS" : "FAIL"}</span></td>
+          <td style="font-size:11.5px;color:var(--muted);">${escapeHtml(ts)}</td>
+          <td><button type="button" class="btn-ghost v1-tbtn" data-view-eval-run="${escapeHtml(r.run_id)}">查看明细</button></td>
+        </tr>`;
+      })
+      .join("");
+
+    wrap.innerHTML = `<table class="data-table">
+      <thead><tr><th>评测单号</th><th>实验组 / 库</th><th>Recall@5</th><th>CR@3</th><th>MRR@5</th><th>防串台</th><th>警示保留</th><th>拒答/误拒</th><th>校验TPR/FPR</th><th>验收</th><th>时间</th><th>操作</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:20px;">暂无历史评测记录</td></tr>`}</tbody>
+    </table>`;
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message || String(err);
+      errEl.classList.remove("hidden");
+    }
+    wrap.innerHTML = "";
+  }
+}
+
 async function loadEvalFlywheel() {
   const wrap = document.getElementById("flywheel-table-wrap");
   const errEl = document.getElementById("flywheel-err");
@@ -2247,12 +2431,73 @@ document.addEventListener("click", async (e) => {
     loadEvalFlywheel();
     return;
   }
+  if (e.target.id === "refresh-eval-runs-btn") {
+    loadEvalRuns();
+    return;
+  }
+  if (e.target.id === "eval-case-details-close") {
+    const detWrap = document.getElementById("eval-case-details-wrap");
+    if (detWrap) detWrap.classList.add("hidden");
+    return;
+  }
+  const viewRunBtn = e.target.closest("[data-view-eval-run]");
+  if (viewRunBtn) {
+    const run = cachedEvalRuns.find((r) => r.run_id === viewRunBtn.dataset.viewEvalRun);
+    if (run) {
+      renderEvalRunOverview(run, true);
+      if (!Array.isArray(run.case_details) || !run.case_details.length) {
+        showToast("已切换指标看板至该次记录（离线脚本记录无逐题明细）");
+      }
+    }
+    return;
+  }
+  if (e.target.id === "run-eval-btn") {
+    const btn = e.target;
+    const errEl = document.getElementById("eval-runs-err");
+    const source = document.getElementById("eval-run-source")?.value || "sample";
+    const mode = document.getElementById("eval-run-mode")?.value || "prod_hybrid_rerank";
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = "⏳ 正在评测检索指标...";
+    try {
+      const resp = await apiFetch("/eval/runs/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, mode }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error?.message || `评测执行失败（HTTP ${resp.status}）`);
+      }
+      const s = data.summary_metrics || {};
+      showToast(
+        `评测完成（${data.run_id}）：Recall@5 ${fmtPct(s.recall_at_5)} · MRR@5 ${fmtNum(s.mrr_at_5, 3)}`,
+        data.passed_acceptance ? "ok" : "err"
+      );
+      await loadEvalRuns(data.run_id, true);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || String(err);
+        errEl.classList.remove("hidden");
+      }
+      showToast(err.message || "评测失败", "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+    return;
+  }
   const revBtn = e.target.closest("[data-eval-review-id]");
   if (revBtn) {
     const caseId = revBtn.dataset.evalReviewId;
     const decision = revBtn.dataset.evalDecision;
     const resp = await apiFetch(`/eval/cases/${encodeURIComponent(caseId)}/review`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ decision, review_note: `主控制台审核：${decision}` }),
     });
     if (resp.ok) {

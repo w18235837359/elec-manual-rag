@@ -1,4 +1,4 @@
-"""Standalone sandboxed preview-renderer microservice (backend_net only, zero secrets, RO PDF mount)."""
+"""独立的沙盒预览渲染微服务（仅限后端网络，无秘密，PDF 只读挂载）。"""
 
 from __future__ import annotations
 

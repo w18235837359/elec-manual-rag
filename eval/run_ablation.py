@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -156,6 +157,38 @@ async def main() -> None:
             dense_only=False,
             enable_rerank=True,
         )
+        # Persist both ablation runs into PG `eval_runs` so the Web Console dashboard displays them
+        try:
+            from psycopg.types.json import Jsonb
+
+            assert pg.pool is not None
+            async with pg.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    for run_item in (baseline_res, prod_res):
+                        s = dict(run_item["summary"])
+                        s["case_count"] = len(dataset.get("cases", []))
+                        await cur.execute(
+                            """
+                            INSERT INTO eval_runs (
+                                run_id, hardware_profile, mode, collection_name, max_sensitivity,
+                                config_snapshot, summary_metrics, passed_acceptance, case_details, created_by
+                            ) VALUES (%s, %s, %s, %s, 'L1_PUBLIC', %s, %s, %s, %s, NULL)
+                            """,
+                            (
+                                f"run_{uuid.uuid4().hex[:12]}",
+                                settings.hardware_profile,
+                                run_item["mode"],
+                                run_item["collection"],
+                                Jsonb({"source": str(args.dataset), "mode": run_item["mode"]}),
+                                Jsonb(s),
+                                bool(s.get("passed_acceptance", False)),
+                                Jsonb([]),
+                            ),
+                        )
+                await conn.commit()
+        except Exception as exc:
+            print(f"[warn] failed to persist eval_runs to PostgreSQL: {exc}")
+
         report_md = render_markdown_report([baseline_res, prod_res])
         Path(args.output).write_text(report_md, encoding="utf-8")
         print(report_md)

@@ -46,32 +46,33 @@ class AuthError(Exception):
         self.code = code
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True) # 自动变成构造函数 只读 不可改 防止越权
 class UserContext:
     user_id: str
     username: str
     role: UserRole
     department: str
-    managed_departments: Tuple[str, ...]
+    managed_departments: Tuple[str, ...] # 防止别人添加偷偷塞部门
     is_active: bool
     must_change_password: bool
     token_version: int
 
-    @property
+    @property # 可以不用写括号调用
     def default_sensitivities(self) -> Tuple[SensitivityLevel, ...]:
-        return ROLE_DEFAULT_SENSITIVITIES[self.role]
+        return ROLE_DEFAULT_SENSITIVITIES[self.role] # 返回默认密级
 
-
+# 创建密码
 def hash_password(password: str, enforce_min_length: bool = True) -> str:
     if enforce_min_length and len(password) < 8:
         raise ValueError("密码长度至少为 8 位。")
-    if _ARGON2 is not None:
+    if _ARGON2 is not None: # 加密
         return _ARGON2.hash(password)
-    salt = os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310_000)
+    salt = os.urandom(16) # 随机生成16个字节的盐 避免哈希一致
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310_000)# 加密 计算31w次
     return "pbkdf2_sha256$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode()
+    # 返回加密后的文本
 
-
+# 验证密码
 def verify_password(password: str, password_hash: str) -> bool:
     if password_hash.startswith("$argon2"):
         if _ARGON2 is None:
@@ -89,8 +90,9 @@ def verify_password(password: str, password_hash: str) -> bool:
         actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310_000)
         return hmac.compare_digest(actual, expected)
     return False
+    #输入的密码 进行同一批的计算 最后验证加密后的文本是否一样
 
-
+# 一次性密码
 def generate_one_time_password() -> str:
     """Generate a high-entropy temporary password for forced password-change reset flow."""
     return "Tmp@" + secrets.token_urlsafe(12)
@@ -116,23 +118,23 @@ class JWTManager:
             "sub": user.user_id,
             "username": user.username,
             "role": user.role.value,
-            "ver": user.token_version,
+            "ver": user.token_version, # 和PG库核对
             "iat": int(now.timestamp()),
             "exp": int(exp.timestamp()),
-            "jti": jti,
+            "jti": jti, # 唯一编号
         }
         token = jwt.encode(
             payload,
             self._keys[self._active_kid],
             algorithm="HS256",
-            headers={"kid": self._active_kid},
+            headers={"kid": self._active_kid}, # 哪个钥匙盖的章
         )
-        csrf_token = secrets.token_urlsafe(24)
+        csrf_token = secrets.token_urlsafe(24) # 配套的CSRF令牌
         return token, csrf_token
 
     def decode_token(self, token: str) -> Dict[str, Any]:
         try:
-            header = jwt.get_unverified_header(token)
+            header = jwt.get_unverified_header(token) # 解析出来取头
         except jwt.PyJWTError as exc:
             raise AuthError("无效的认证令牌。", 401, "INVALID_TOKEN") from exc
 
@@ -153,7 +155,10 @@ class JWTManager:
                 last_err = exc
         raise AuthError("认证令牌验签失败。", 401, "INVALID_TOKEN") from last_err
 
-
+# ==============================================================================
+# Login Rate Limiting (In-Memory per-IP Sliding Window)
+# ==============================================================================
+# 内存中每个IP的滑动窗口限制器（数据库还会强制执行账户级别的5次失败锁定）。
 class LoginRateLimiter:
     """In-memory per-IP sliding window guard (DB also enforces account-level 5-fail lockout)."""
 
@@ -165,7 +170,7 @@ class LoginRateLimiter:
     def check_and_record(self, key: str) -> None:
         now = time.monotonic()
         cutoff = now - self.window_sec
-        hits = [ts for ts in self._buckets.get(key, []) if ts > cutoff]
+        hits = [ts for ts in self._buckets.get(key, []) if ts > cutoff]  # 只保留最近的６０秒之内
         if len(hits) >= self.max_attempts:
             raise AuthError("登录尝试过于频繁，请稍后再试。", 429, "RATE_LIMITED")
         hits.append(now)
@@ -241,7 +246,7 @@ def assert_can_manage_documents(
                 "OUT_OF_MANAGED_DEPARTMENTS",
             )
 
-
+# 被重置密码的个人角色有没有没过期的高密授权
 def requires_dual_password_reset_approval(
     target_role: UserRole,
     has_active_high_grants: bool,
@@ -293,7 +298,7 @@ def can_user_access_family(
         return user.department in depts
     return True
 
-
+# 防止绕过权限
 def filter_history_messages_by_access(
     raw_messages: List[Dict[str, Any]],
     allowed_family_ids: Set[str],

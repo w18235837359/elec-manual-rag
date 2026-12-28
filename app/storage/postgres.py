@@ -1,4 +1,4 @@
-"""Async PostgreSQL repository: Single Source of Truth for auth, permissions, chunks, queue, audit, and concurrency."""
+"""异步 PostgreSQL 存储库：作为身份验证、权限、数据块、队列、审计及并发控制的“单一事实来源”。"""
 
 from __future__ import annotations
 
@@ -380,10 +380,9 @@ class PostgresRepository:
         narrow_doc_ids: Optional[Sequence[str]] = None,
         narrow_brands: Optional[Sequence[str]] = None,
     ) -> Tuple[List[str], Set[str], Dict[str, Dict[str, Any]]]:
-        """Directly compute the user's visible READY+ACTIVE doc_ids from PG (uncached!).
+        """直接从 PG 计算用户可见的 READY+ACTIVE doc_ids（未缓存！）。
 
-        PostgreSQL is the Single Source of Truth for sensitivity, department, grants,
-        and version activation. Qdrant never stores mutable security state.
+        PostgreSQL 是敏感性、部门、授权和版本激活的唯一可信来源。Qdrant 从不存储可变的安全状态。
         """
         if user.role == UserRole.AUDITOR:
             return [], set(), {}
@@ -420,9 +419,9 @@ class PostgresRepository:
                                   OR f.allowed_departments && %s::TEXT[]
                               )
                           )
-                      )
+                      ) 
                     """,
-                    (user.user_id, default_levels, dept_scope),
+                    (user.user_id, default_levels, dept_scope),# 查出当前用户权限中有权看到的所有“生效且已就绪”的手册
                 )
                 rows = await cur.fetchall()
 
@@ -936,7 +935,7 @@ class PostgresRepository:
             await conn.commit()
         return dict(claimed) if claimed else None
 
-    async def update_job_progress(
+    async def update_job_progress( # 更新工作进度
         self,
         job_id: str,
         stage: str,
@@ -1146,7 +1145,7 @@ class PostgresRepository:
         assert self.pool is not None
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("SELECT * FROM device_model_dict ORDER BY brand, canonical_model")
+                await cur.execute("SELECT * FROM device_model_dict ORDER BY brand, canonical_model") # 把设备型号字典表（device_model_dict）里的所有记录全部查出来，先按品牌（brand）排序，同一品牌内再按标准型号名（canonical_model）排序
                 return [dict(r) for r in await cur.fetchall()]
 
     # ==========================================================================
@@ -1186,7 +1185,7 @@ class PostgresRepository:
                     """,
                     (session_id, user_id),
                 )
-                return [dict(r) for r in await cur.fetchall()]
+                return [dict(r) for r in await cur.fetchall()] # 安全地查出某个会话里的全部历史消息，并按时间从早到晚排列
 
     async def save_message(
         self,
@@ -1259,16 +1258,16 @@ class PostgresRepository:
 
     async def save_query_trace(self, trace: Dict[str, Any]) -> Tuple[str, datetime]:
         """Persist query trace; encrypt sensitive text fields for L3/L4 while keeping safe operational metadata."""
-        trace_id = trace.get("trace_id") or str(uuid.uuid4())
-        created_at = trace.get("created_at") or datetime.now(timezone.utc)
-        max_sens = SensitivityLevel(trace.get("max_sensitivity", SensitivityLevel.L1_PUBLIC.value))
-        is_enc = max_sens in ENCRYPTED_SENSITIVITIES
-
-        summary = redact_summary(trace.get("raw_query", ""), max_len=80, is_high_sensitivity=is_enc)
+        trace_id = trace.get("trace_id") or str(uuid.uuid4()) # 生成唯一的 trace_id，如果 trace 中没有提供，则生成一个新的 UUID
+        created_at = trace.get("created_at") or datetime.now(timezone.utc) # 生成创建时间，如果 trace 中没有提供，则使用当前 UTC 时间
+        max_sens = SensitivityLevel(trace.get("max_sensitivity", SensitivityLevel.L1_PUBLIC.value)) # 获取最大敏感性级别，如果 trace 中没有提供，则默认为 L1_PUBLIC
+        is_enc = max_sens in ENCRYPTED_SENSITIVITIES # 判断是否需要加密
+ 
+        summary = redact_summary(trace.get("raw_query", ""), max_len=80, is_high_sensitivity=is_enc) #生成一段80字的摘要，用于快速查看查询内容，同时考虑是否为高敏感性数据
         enc_ver: Optional[str] = None
         enc_blob: Optional[bytes] = None
 
-        if is_enc:
+        if is_enc: # 高密
             enc_ver, enc_blob = self.cipher.encrypt_json(
                 {
                     "raw_query": trace.get("raw_query", ""),
@@ -1277,13 +1276,13 @@ class PostgresRepository:
                     "citations": trace.get("citations", []),
                 },
                 aad=f"query_traces:{trace_id}",
-            )
+            ) # 把这几个敏感字段加密成密文
             raw_q, rew_q, ans, cits = None, None, None, []
-        else:
+        else: # 低密
             raw_q = trace.get("raw_query", "")
             rew_q = trace.get("rewritten_query")
             ans = trace.get("answer", "")
-            cits = trace.get("citations", [])
+            cits = trace.get("citations", []) # 明文存储
 
         assert self.pool is not None
         async with self.pool.connection() as conn:
@@ -1332,7 +1331,7 @@ class PostgresRepository:
                         enc_blob,
                         summary,
                     ),
-                )
+                ) # 写入PG库
             await conn.commit()
         return trace_id, created_at
 

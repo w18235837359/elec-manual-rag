@@ -109,12 +109,12 @@ class CreateSessionRequest(BaseModel):
 
 class ChatStreamRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
-    session_id: Optional[str] = None
-    selected_brands: List[str] = Field(default_factory=list)
-    selected_models: List[str] = Field(default_factory=list)
-    narrow_doc_ids: List[str] = Field(default_factory=list)
-    verification_mode: Optional[Literal["standard", "strict"]] = None
-    image_base64: Optional[str] = Field(default=None, max_length=6_000_000)
+    session_id: Optional[str] = None # 没有就新建
+    selected_brands: List[str] = Field(default_factory=list) # 勾选的品牌
+    selected_models: List[str] = Field(default_factory=list) # 勾选的型号
+    narrow_doc_ids: List[str] = Field(default_factory=list) # 查询几本手册
+    verification_mode: Optional[Literal["standard", "strict"]] = None # 标准格式 严格模式
+    image_base64: Optional[str] = Field(default=None, max_length=6_000_000) # 传图的上限为4mb 因为Base64 编码后体积会变大 4/3 倍 5.33MB字符串 加上余量 差不多6000000
 
 
 class FeedbackCreateRequest(BaseModel):

@@ -1,4 +1,4 @@
-"""Standalone sandboxed background worker consuming PostgreSQL SKIP LOCKED ingestion queue."""
+"""独立的沙盒后台工作者，消费 PostgreSQL 的 SKIP LOCKED 数据接收队列。"""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ async def run_worker() -> None:
     await pg.open()
     await qdrant.open()
     await qdrant.ensure_collection_and_alias(settings.qdrant_prod_alias)
-    await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias)
+    await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias) #启动和初始化 生产库和实验对照库
 
     pipeline = IngestionPipeline(settings, pg, qdrant, model_client)
     stop_event = asyncio.Event()
@@ -43,32 +43,32 @@ async def run_worker() -> None:
     def _handle_stop(*_: object) -> None:
         stop_event.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in (signal.SIGINT, signal.SIGTERM): #注册关机信号监听
         try:
-            asyncio.get_running_loop().add_signal_handler(sig, _handle_stop)
+            asyncio.get_running_loop().add_signal_handler(sig, _handle_stop) #收到信号 优雅停机
         except NotImplementedError:  # Windows event loop
             pass
 
     last_reconcile = 0.0
     try:
-        while not stop_event.is_set():
-            job = await pg.claim_next_ingestion_job(worker_id=worker_id, visibility_timeout_minutes=10)
-            if job is not None:
+        while not stop_event.is_set(): #只要不是关闭
+            job = await pg.claim_next_ingestion_job(worker_id=worker_id, visibility_timeout_minutes=10) # 调PG库的队列抢任务 10分钟卡死回收
+            if job is not None: #工作进程存在
                 await pipeline.process_job(job)
                 continue
 
-            # Run reconciler every 10 minutes while idle
+            # 超过10分钟空闲清理 处理孤儿向量 保证双库一致
             now = time.monotonic()
             if now - last_reconcile >= 600:
                 stats = await pipeline.reconcile_and_purge()
                 logger.info("Reconciler sweep completed: %s", stats)
                 last_reconcile = now
-
+            #空闲轮询为2秒
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
-    finally:
+    finally: #不管正常还是异常
         await model_client.close()
         await qdrant.close()
         await pg.close()

@@ -1,6 +1,27 @@
-# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag` · v2.0.0)
+# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag` · v2.2.0)
 
-面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**全本地私有化、三员分立权限受控、安全警示代码级置顶、沙箱原图双水印阅览、三层多模态识图兜底**的企业级 RAG 平台。
+面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**全本地私有化、自研垂类蒸馏 Embedding、三员分立权限受控、安全警示代码级置顶、沙箱原图双水印阅览、三层多模态识图兜底**的企业级 RAG 平台。
+
+> **配套开源垂类向量模型（ModelScope）**：[`wenshijie/elec-e5-small-v1`](https://modelscope.cn/models/wenshijie/elec-e5-small-v1)  
+> 基于 17 本多品牌权威电气手册切书 + `BAAI/bge-reranker-v2-m3` Cross-Encoder Listwise KL 散度知识蒸馏微调（118M / 384 维，纯 CPU 10~30ms，0 显存占用），通过 **PG 备份重索引 + Qdrant Alias 蓝绿零停机切换**无缝上线。
+
+---
+
+## 核心实测指标
+
+### 1. 垂类 Embedding 知识蒸馏盲测（3 本全新跨品牌未见手册 · 5,146 块大海捞针 · 纯 384 维向量）
+
+| 模型 / 阶段 | 向量维度 | `Recall@5` | `CR@3` | `MRR@5` | 相对基线 `MRR@5` 提升 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 原生 `intfloat/multilingual-e5-small`（基线） | 384 | `46.67%` | `42.50%` | `0.3924` | — |
+| **自研蒸馏 `wenshijie/elec-e5-small-v1`（Epoch 2 最优）** | **384** | **`67.50%`**（+20.83%） | **`65.00%`**（+22.50%） | **`0.5638`** | **`+43.7%`** |
+
+### 2. 系统端到端同库控制变量消融（内置评测飞轮看板实测）
+
+| 实验组 | `Recall@5` | `CR@3` | `MRR@5` | 防串台 / 警示保留 | 拒答 / 误拒 (FRR) | 校验器 TPR / FPR | 门禁验收 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `fixed_baseline_dense_only`（纯向量基线） | `100.0%` | `80.0%` | `0.850` | `100.0% / 100.0%` | `100.0% / 0.0%` | `100.0% / 0.0%` | `FAIL` |
+| **`prod_hybrid_rerank`（双路 RRF + 精排）** | **`100.0%`** | **`100.0%`** | **`0.900`** | **`100.0% / 100.0%`** | **`100.0% / 0.0%`** | **`100.0% / 0.0%`** | **`PASS`** |
 
 ---
 
@@ -16,7 +37,7 @@
 ### 2. 电气领域专用入库、去噪与混合检索（V1.0 + V2.0）
 * **100% 商用宽松协议**（MIT / Apache-2.0 / BSD，零 AGPL），按 50 页拆分子任务沙箱化异步入库（支持 500 页大手册断点续跑）。
 * **页眉页脚去噪与安全警示免疫**：入库流水线内置 `normalizer`（仅在页面顶部/底部 12% 区域统计重复页眉页脚，安全警示块强制免疫）。
-* **双向量混合检索 + Cross-Encoder 精排**：Dense（`bge-m3` 语义向量，天然支持中英跨语种）+ Sparse（版本化电气定制分词器 `elec_v1`，保护 `E.OC1`、`S7-1200`、`X1-3`、`4-20mA` 等编码），Qdrant 独立 Collection（`prod` / `baseline` 隔离防 IDF 污染）+ Alias 蓝绿重建。
+* **双向量混合检索 + Cross-Encoder 精排**：Dense（默认采用自研蒸馏 [`wenshijie/elec-e5-small-v1`](https://modelscope.cn/models/wenshijie/elec-e5-small-v1) / `multilingual-e5-small` 384 维纯 CPU 极速模型，显存充裕档可改配置无缝切换 `bge-m3`）+ Sparse（版本化电气定制分词器 `elec_v1`，保护 `E.OC1`、`S7-1200`、`X1-3`、`4-20mA` 等编码，Qdrant 服务端动态 `Modifier.IDF`）+ `BAAI/bge-reranker-base` 精排；显式多型号对比支持 `asyncio.gather` 并行子检索与每型号保底父块防截断；支持 PG `child_chunks` 免 PDF 重解析 + Qdrant Alias 蓝绿零停机切库（`scripts/blue_green_reindex.py`）。
 
 ### 3. 代码级安全护栏与低延迟推理（V1.0）
 * **双源安全警示代码级置顶**：局部父块警示 + 按操作意图（接线/拆盖/维修/上电）自动关联手册文档级通用警示；`DANGER` 级强制展开不可折叠，`WARNING/CAUTION` 限 3 条防疲劳。
@@ -93,4 +114,9 @@ python eval/calibrate_threshold.py --dataset eval/dataset.sample.json
 
 # 5. 独立 Collection 消融评测（structural vs semantic_dynamic vs fixed_baseline）
 python eval/run_ablation.py --dataset eval/dataset.sample.json
+
+# 6. 更换 Embedding 模型后，从 PG 备份免 PDF 解析蓝绿零停机重索引并切换 Qdrant Alias
+docker compose exec rag-app python scripts/blue_green_reindex.py --target-collection manual_chunks_prod_v2
+# 如需 1 秒无损回滚至旧集合：
+docker compose exec rag-app python scripts/blue_green_reindex.py --swap-only manual_chunks_prod_v1
 ```
