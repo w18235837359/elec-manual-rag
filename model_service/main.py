@@ -8,6 +8,7 @@ from duplicating memory/VRAM and enables independent CPU/GPU placement:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -24,6 +25,9 @@ EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "intfloat/multilingual-
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")
 RERANKER_MODEL_NAME = os.getenv("RERANKER_MODEL_NAME", "BAAI/bge-reranker-base")
 RERANKER_DEVICE = os.getenv("RERANKER_DEVICE", "cpu")
+RERANKER_MAX_LENGTH = int(os.getenv("RERANKER_MAX_LENGTH", "512"))
+RERANKER_DEFAULT_MAX_DOC_CHARS = int(os.getenv("RERANKER_DEFAULT_MAX_DOC_CHARS", "1800"))
+RERANKER_BATCH_SIZE = int(os.getenv("RERANKER_BATCH_SIZE", "32"))
 ENABLE_RERANK = os.getenv("ENABLE_RERANK", "true").lower() in ("1", "true", "yes")
 HF_OFFLINE = os.getenv("HF_HUB_OFFLINE", "1") == "1"
 
@@ -81,7 +85,7 @@ def _load_reranker_background() -> None:
             target,
             device=RERANKER_DEVICE,
             local_files_only=bool(local_dir),
-            max_length=512,
+            max_length=RERANKER_MAX_LENGTH,
         )
         _state["reranker"] = reranker
         _state["reranker_status"] = "ready"
@@ -124,7 +128,7 @@ async def lifespan(_: FastAPI):
                 rr_target,
                 device=RERANKER_DEVICE,
                 local_files_only=True,
-                max_length=512,
+                max_length=RERANKER_MAX_LENGTH,
             )
             _state["reranker"] = reranker # 有缓存直接装进内存常驻
             _state["reranker_status"] = "ready"
@@ -159,7 +163,7 @@ class EmbedResponse(BaseModel):
 class RerankRequest(BaseModel):
     query: str = Field(..., min_length=1)
     documents: List[str] = Field(..., min_length=1, max_length=64)
-    max_doc_chars: int = Field(default=1800, ge=200, le=4000)
+    max_doc_chars: int = Field(default=RERANKER_DEFAULT_MAX_DOC_CHARS, ge=200, le=4000)
 
 
 class RerankScoreItem(BaseModel):
@@ -204,9 +208,15 @@ async def embed(req: EmbedRequest):
     embedder = _state.get("embedder")
     if embedder is None:
         raise HTTPException(status_code=503, detail="Embedding model unavailable")
-    
+    import torch
+
     prepared = [format_text_for_embedding(t, req.input_type, EMBEDDING_MODEL_NAME) for t in req.texts]
-    vecs = embedder.encode(prepared, normalize_embeddings=True, show_progress_bar=False)
+
+    def _run_embed():
+        with torch.inference_mode():
+            return embedder.encode(prepared, normalize_embeddings=True, show_progress_bar=False)
+
+    vecs = await asyncio.to_thread(_run_embed)
     as_list = vecs.tolist()
     return EmbedResponse(
         model=EMBEDDING_MODEL_NAME,
@@ -223,8 +233,19 @@ async def rerank(req: RerankRequest):
     import torch
 
     pairs = [(req.query, doc[: req.max_doc_chars]) for doc in req.documents] # 问题 文档
-    # Use Identity activation_fn so sentence-transformers v3+ returns raw logits (avoid double-sigmoid!)
-    logits = reranker.predict(pairs, show_progress_bar=False, activation_fn=torch.nn.Identity())
+    bs = max(1, min(len(pairs), RERANKER_BATCH_SIZE))
+
+    def _run_rerank():
+        # Use Identity activation_fn so sentence-transformers v3+ returns raw logits (avoid double-sigmoid!)
+        with torch.inference_mode():
+            return reranker.predict(
+                pairs,
+                batch_size=bs,
+                show_progress_bar=False,
+                activation_fn=torch.nn.Identity(),
+            )
+
+    logits = await asyncio.to_thread(_run_rerank)
     items = [
         RerankScoreItem(index=i, raw_logit=float(val), score=sigmoid(float(val)))
         for i, val in enumerate(logits)
