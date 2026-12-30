@@ -219,6 +219,32 @@ class ControlledReactRunner:
             timeout=self.settings.react_tool_timeout_sec,
         )
 
+        # 若 LLM 自填的 brand/model 别名与库内元数据不完全一致导致硬过滤 0 命中，
+        # 保留 cloud_egress_only=True 与用户 RBAC 不变，将型号/品牌词拼入检索句自动软重捞一次。
+        if not outcome.parents and (models or brands) and not selected_models and not selected_brands:
+            prefix = " ".join([*(brands or []), *(models or [])]).strip()
+            relaxed_q = f"{prefix} {q_str}".strip() if prefix and prefix not in q_str else q_str
+            outcome = await asyncio.wait_for(
+                self.retriever.retrieve(
+                    user=user,
+                    query=relaxed_q,
+                    filter_models=None,
+                    narrow_doc_ids=narrow_doc_ids,
+                    narrow_brands=None,
+                    cloud_egress_only=True,
+                ),
+                timeout=self.settings.react_tool_timeout_sec,
+            )
+
+        logger.info(
+            "Track-C tool=%s args=%s -> parents=%d top1=%.4f passed=%s",
+            tool_name,
+            tool_args,
+            len(outcome.top5_parents_for_eval or outcome.parents),
+            float(outcome.top1_score or 0.0),
+            outcome.passed_threshold,
+        )
+
         # Layer 2 (defense-in-depth): verify zero non-L1 or non-egress document leaked into results
         if outcome.max_sensitivity != SensitivityLevel.L1_PUBLIC:
             return [], outcome, True
