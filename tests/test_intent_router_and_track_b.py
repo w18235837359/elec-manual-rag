@@ -473,3 +473,54 @@ async def test_orchestrator_unreadable_image_falls_back_to_refusal_without_llm()
     assert "refused" in [n for n, _ in events]
     assert dict(events)["done"]["route_track"] == "A"
     assert dict(events)["done"]["fallback_reason"] == "UNREADABLE_IMAGE"
+
+
+def test_external_brand_extraction_prevents_cross_brand_leak() -> None:
+    from app.ingestion.model_matcher import ModelEntry, ModelMatcher
+
+    matcher = ModelMatcher([ModelEntry(brand="汇川", canonical_model="MD310")])
+    assert "ABB" in matcher.extract_brands("ABB变频器内端子 RO3A RO3B")
+    assert "西门子" in matcher.extract_brands("Siemens S7-1200 接线图")
+    assert "施耐德" in matcher.extract_brands("施耐德 ATV320 面板")
+    assert matcher.extract_brands("汇川 MD310 参数") == ["汇川"]
+
+
+def test_toc_snippet_filter_blocks_toc_and_keeps_body() -> None:
+    from app.retrieval.hybrid_retriever import is_toc_snippet
+
+    toc_sample = (
+        "目 录\n"
+        "第1章 安全注意事项 .................... 5\n"
+        "第3章 安装与接线 ...................... 23\n"
+        "3.2.2 主回路端子说明 .................. 33\n"
+        "4.13 变频器 AO 端口的使用方法 ......... 59\n"
+    )
+    body_sample = (
+        "3.2.2 主回路端子说明：R、S、T 为三相交流电源输入端子，"
+        "U、V、W 为变频器输出端子，PE 为保护接地端子，接地电阻小于 0.1Ω。"
+    )
+    assert is_toc_snippet(toc_sample) is True
+    assert is_toc_snippet(body_sample) is False
+
+
+@pytest.mark.asyncio
+async def test_fresh_image_skips_multi_turn_rewrite_contamination() -> None:
+    from app.generation.query_processor import QueryProcessor
+    from app.ingestion.model_matcher import ModelEntry, ModelMatcher
+
+    class _FailIfCalledLLM:
+        async def complete_json(self, *args, **kwargs):
+            raise AssertionError("上传新图且未提对比词时不应调用 multi-turn LLM 改写")
+
+    qp = QueryProcessor(llm=_FailIfCalledLLM())
+    matcher = ModelMatcher([ModelEntry(brand="汇川", canonical_model="CP320")])
+    history = [{"role": "user", "content": "帮我看看 CP320 接线图"}, {"role": "assistant", "content": "这是 CP320..."}]
+    pq = await qp.process(
+        raw_query="帮我解释一下这个图\n[现场图片识图线索] ABB变频器内端子 RO3A 触摸屏",
+        history=history,
+        matcher=matcher,
+        has_image=True,
+    )
+    assert pq.query_path == "first_turn"
+    assert pq.was_rewritten is False
+    assert "ABB" in pq.detected_brands

@@ -48,6 +48,10 @@ _FOLLOWUP_REFERENCE_TERMS = (
     "它", "这个", "那个", "该型号", "上述", "上面", "刚才", "前面",
     "继续", "还有", "另外", "区别", "对比", "比较", "一样吗", "相同吗", "不同",
 )
+# 上传新图时，仅显式对比/引用上文才需要多轮改写（“这个图”指代当前新图，不应继承旧设备历史）
+_IMAGE_EXPLICIT_HISTORY_TERMS = (
+    "上述", "上面", "刚才", "前面", "区别", "对比", "比较", "一样吗", "相同吗", "不同",
+)
 
 
 @dataclass
@@ -74,6 +78,7 @@ class QueryProcessor:
         history: Sequence[Dict[str, str]],
         matcher: ModelMatcher,
         selected_models: Optional[Sequence[str]] = None,
+        has_image: bool = False,
     ) -> ProcessedQuery:
         direct_models = matcher.extract_models(raw_query)
         direct_brands = matcher.extract_brands(raw_query)
@@ -85,11 +90,11 @@ class QueryProcessor:
 
         op_tags = detect_operation_tags(raw_query)
 
-        # Turn 1 OR self-contained explicit-model query (switching devices in same chat without pronouns,
-        # including unregistered wild model codes like XZ-9999 so Guard B catches them cleanly):
+        # Turn 1 OR self-contained explicit-model query OR fresh image upload without explicit comparison/followup:
         # Skip LLM multi-turn rewrite to guarantee 0ms overhead and prevent cross-device history contamination!
         has_followup_ref = any(tok in raw_query for tok in _FOLLOWUP_REFERENCE_TERMS)
-        if not history or ((direct_models or unreg_models) and not has_followup_ref):
+        image_needs_history = any(tok in raw_query for tok in _IMAGE_EXPLICIT_HISTORY_TERMS)
+        if not history or (has_image and not image_needs_history) or ((direct_models or unreg_models) and not has_followup_ref):
             return ProcessedQuery(
                 raw_query=raw_query,
                 standalone_query=raw_query,

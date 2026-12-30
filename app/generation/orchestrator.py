@@ -264,12 +264,13 @@ class RagOrchestrator:
             except ValueError as exc:
                 image_analysis = {"status": "invalid_image", "engine": "none", "extracted_hint": "", "message": str(exc)}
 
-        # Step 1: 查询处理（第 1 轮 = 零次大模型调用！）
+        # Step 1: 查询处理（第 1 轮 / 上传新图无对比指代 = 零次大模型调用，防止旧对话历史污染新图！）
         pq = await self.query_processor.process(
             raw_query=effective_query, # 问题+线索
             history=llm_safe_history, #安全历史
             matcher=matcher, # 型号
             selected_models=selected_models, #已选择的模型
+            has_image=bool(image_base64),
         )# 把用户的问题+型号等整理成标准格式
         query_path = pq.query_path
         crag_retried = False # 是否触发重试
@@ -346,6 +347,30 @@ class RagOrchestrator:
                             "请联系文档管理员（doc_admin）或相关业务人员及时上传更新该型号手册。"
                         ),
                     }
+
+        # Guard D (低风险无型号新图防盲搜串台): 上传了图片、意图为高置信度低风险图面解读，
+        # 但图片与提问中均未命中知识库已注册设备型号（且未手动指定型号/文档）时，
+        # 禁止凭通用电气词（“变频器/端子/接线”）全库跨设备盲捞无关手册，直接交由轨道 B 解读图面本身。
+        if (
+            permission_blocked is None
+            and missing_doc_reason is None
+            and image_analysis is not None
+            and self.settings.enable_intent_router
+            and self.settings.enable_vlm_fallback_explain
+            and route_decision.intent == "diagram_overview"
+            and route_decision.confidence >= self.settings.router_min_confidence
+            and not pq.detected_models
+            and not selected_models
+            and not narrow_doc_ids
+        ):
+            missing_doc_reason = {
+                "reason": "DOCUMENT_NOT_FOUND",
+                "missing_targets": [],
+                "message": (
+                    "图面中未识别到知识库已收录的设备型号，系统已拦截无关手册盲搜以防跨设备误导。"
+                    "请确认设备型号，或联系文档管理员（doc_admin）补充对应手册。"
+                ),
+            }
 
         if permission_blocked is not None or missing_doc_reason is not None:
             outcome = RetrievalOutcome(

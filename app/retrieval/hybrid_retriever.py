@@ -4,11 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 logger = logging.getLogger(__name__)
+
+# 目录页（TOC）识别特征：密集的省略号/点状引导线接页码，或“目录”页含大量章节页码条目
+_TOC_DOT_LEADER_RE = re.compile(r"(?:\.{4,}|·{4,}|…{2,}|_{4,})\s*\d{1,4}")
+_TOC_HEADER_RE = re.compile(r"(?:^|\n)\s*(?:目\s*录|contents|table\s+of\s+contents)\b", re.IGNORECASE)
+_TOC_SECTION_PAGE_RE = re.compile(r"(?:第\s*\d+\s*章|\d+\.\d+(?:\.\d+)?)\s*[^\n]{2,40}\s+\d{1,4}\s*(?:\n|$)")
+
+
+def is_toc_snippet(text: str) -> bool:
+    """判断切片是否为 PDF 目录页（避免目录页因堆满高频词骗过精排阈值）。"""
+    if not text:
+        return False
+    if len(_TOC_DOT_LEADER_RE.findall(text)) >= 3:
+        return True
+    if _TOC_HEADER_RE.search(text[:200]) and len(_TOC_SECTION_PAGE_RE.findall(text)) >= 4:
+        return True
+    return False
 
 from app.core.auth import UserContext
 from app.core.config import SENSITIVITY_RANK, SensitivityLevel, Settings
@@ -219,6 +236,17 @@ class HybridRetriever:
                 final_limit=self.settings.rerank_top_k,
                 dense_only=dense_only,
             ) # 单型号或未指定型号时，直接按整体候选池检索
+
+        # 过滤 PDF 目录页切片，防止目录页凭高频关键词骗过精排阈值造成张冠李戴
+        if hits:
+            non_toc_hits = [h for h in hits if not is_toc_snippet(str(h.get("snippet") or ""))]
+            if len(non_toc_hits) < len(hits):
+                logger.info(
+                    "Filtered %d TOC snippet(s) before rerank (remaining=%d)",
+                    len(hits) - len(non_toc_hits),
+                    len(non_toc_hits),
+                )
+            hits = non_toc_hits
 
         # 如果严格的模型过滤没有结果，调用者（CRAG）可能会决定放宽条件
         if not hits:

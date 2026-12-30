@@ -19,6 +19,25 @@ class ModelEntry:
     fault_code_patterns: Tuple[str, ...] = ()
 
 
+# 主流外部工业电气品牌词表（防止库外品牌图/提问跨品牌盲搜库内其他品牌手册）
+_KNOWN_EXTERNAL_BRANDS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("ABB", re.compile(r"(?<![A-Za-z0-9])ABB(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("西门子", re.compile(r"西门子|(?<![A-Za-z0-9])Siemens(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("施耐德", re.compile(r"施耐德|(?<![A-Za-z0-9])Schneider(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("三菱", re.compile(r"三菱|(?<![A-Za-z0-9])Mitsubishi(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("欧姆龙", re.compile(r"欧姆龙|(?<![A-Za-z0-9])Omron(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("台达", re.compile(r"台达|(?<![A-Za-z0-9])Delta(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("安川", re.compile(r"安川|(?<![A-Za-z0-9])Yaskawa(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("丹佛斯", re.compile(r"丹佛斯|(?<![A-Za-z0-9])Danfoss(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("富士", re.compile(r"富士电机|富士变频器|(?<![A-Za-z0-9])Fuji(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("松下", re.compile(r"松下|(?<![A-Za-z0-9])Panasonic(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("英威腾", re.compile(r"英威腾|(?<![A-Za-z0-9])INVT(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("伟创", re.compile(r"伟创|(?<![A-Za-z0-9])Veichi(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("罗克韦尔", re.compile(r"罗克韦尔|(?<![A-Za-z0-9])(?:Rockwell|Allen-Bradley)(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("倍福", re.compile(r"倍福|(?<![A-Za-z0-9])Beckhoff(?![A-Za-z0-9])", re.IGNORECASE)),
+)
+
+
 class ModelMatcher:
     """Matches electrical equipment models using descending-length regex + ASCII boundary guards."""
 
@@ -89,6 +108,14 @@ class ModelMatcher:
         for entry in self.entries:
             if entry.brand and entry.brand.lower() in low and entry.brand not in brands:
                 brands.append(entry.brand)
+        # 补充识别未录入词典的主流外部工业品牌，确保 Guard A 能拦截跨品牌串台
+        existing_low = {b.lower() for b in brands}
+        for canonical_brand, pat in _KNOWN_EXTERNAL_BRANDS:
+            if canonical_brand.lower() in existing_low:
+                continue
+            if pat.search(text):
+                brands.append(canonical_brand)
+                existing_low.add(canonical_brand.lower())
         return brands
 
     def extract_unregistered_model_candidates(self, text: str) -> List[str]:
