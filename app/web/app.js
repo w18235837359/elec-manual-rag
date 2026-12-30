@@ -562,10 +562,11 @@ function renderSafetyBanners(payload) {
     const isDanger = w.severity === "DANGER";
     const cls = isDanger ? "danger" : "warning";
     const title = isDanger ? "⛔ DANGER · 危险警示（强制展开不可折叠）" : `⚠️ ${escapeHtml(w.severity)} · 安全警示`;
+    const pageSuffix = w.page_num != null && w.page_num !== "" ? ` P.${escapeHtml(w.page_num)}` : "";
     html += `<div class="safety-banner ${cls}">
       <div class="safety-banner-head">
         <span>${title}</span>
-        <span>${escapeHtml(w.file_name || "")} P.${escapeHtml(w.page_num || 1)}</span>
+        <span>${escapeHtml(w.file_name || "")}${pageSuffix}</span>
       </div>
       <div>${escapeHtml(w.text)}</div>
     </div>`;
@@ -573,7 +574,8 @@ function renderSafetyBanners(payload) {
   if (collapsed.length) {
     html += `<details class="safety-banner warning"><summary>展开其余 ${collapsed.length} 条一般注意事项（防警告疲劳折叠）</summary>`;
     for (const w of collapsed) {
-      html += `<div style="margin-top:6px;">• ${escapeHtml(w.text)} <span style="opacity:.75;">(P.${escapeHtml(w.page_num || 1)})</span></div>`;
+      const cPage = w.page_num != null && w.page_num !== "" ? ` <span style="opacity:.75;">(P.${escapeHtml(w.page_num)})</span>` : "";
+      html += `<div style="margin-top:6px;">• ${escapeHtml(w.text)}${cPage}</div>`;
     }
     html += `</details>`;
   }
@@ -686,6 +688,7 @@ async function inspectTrace(traceId) {
       <div class="kpi-mini"><span>Token (入/出)</span><b>${escapeHtml(t.prompt_tokens)}/${escapeHtml(t.completion_tokens)}</b></div>
     </div>
     <div class="cite-card" style="font-size:12px;">
+      <div><b>路由轨道：</b><code>${escapeHtml(t.route_track || "A")}</code>${t.router_confidence != null ? ` (置信度 ${escapeHtml(Number(t.router_confidence).toFixed(2))})` : ""}${t.fallback_reason ? ` · <b>回退/拦截：</b><code>${escapeHtml(t.fallback_reason)}</code>` : ""}</div>
       <div><b>识别型号：</b>${escapeHtml((t.detected_models || []).join(", ") || "无")}</div>
       <div><b>CRAG 重试：</b>${t.crag_retried ? "是" : "否"} · <b>降级纯检索：</b>${t.degraded_retrieval_only ? "是" : "否"} · <b>排队：</b>${escapeHtml(t.queued_ms || 0)} ms</div>
       ${t.rewritten_query ? `<div style="margin-top:4px;"><b>改写问句：</b>${escapeHtml(t.rewritten_query)}</div>` : ""}
@@ -876,6 +879,7 @@ async function sendChat(queryText) {
             <span>TTFT: <b>${escapeHtml(data.ttft_ms ?? "-")} ms</b></span>
             <span>总耗时: <b>${escapeHtml(data.total_ms)} ms</b></span>
             <span>Tokens: <b>${escapeHtml(data.prompt_tokens || 0)}/${escapeHtml(data.completion_tokens || 0)}</b></span>
+            ${data.route_track && data.route_track !== "A" ? `<span>轨道: <b>${escapeHtml(data.route_track)}</b></span>` : ""}
           </div>
           <div class="msg-actions">
             ${traceId && data.message_id ? `<button class="btn-ghost fb-open" data-rating="1" data-msg-id="${escapeHtml(data.message_id)}" data-trace="${escapeHtml(traceId)}" data-trace-ts="${escapeHtml(data.trace_created_at || '')}">👍 准确</button>` : ""}

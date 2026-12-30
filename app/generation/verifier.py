@@ -213,33 +213,41 @@ class DeterministicVerifier:
         context_texts: Sequence[str],
         num_citations: int,
         strict_mode: bool = False,
+        *,
+        extra_allowed_texts: Sequence[str] = (),
+        require_citations: bool = True,
     ) -> VerificationReport:
-        combined_ctx = "\n".join(context_texts)
+        combined_ctx = "\n".join([*context_texts, *extra_allowed_texts])
         warnings: List[Dict[str, Any]] = []
 
-        # 1. Verify [n] citation indices
-        cited_nums = [int(m.group(1)) for m in _CITATION_RE.finditer(answer)]
-        invalid_cites = sorted({n for n in cited_nums if n < 1 or n > num_citations})
-        if invalid_cites:
-            warnings.append(
-                {
-                    "kind": "invalid_citation",
-                    "message": f"回答包含不存在的引用编号 {invalid_cites}（有效范围 1~{num_citations}）。",
-                }
-            )
+        # 1. Verify [n] citation indices (skipped when require_citations=False, e.g. Track B diagram mode)
+        invalid_cites: List[int] = []
+        missing_cites = False
+        if require_citations:
+            cited_nums = [int(m.group(1)) for m in _CITATION_RE.finditer(answer)]
+            invalid_cites = sorted({n for n in cited_nums if n < 1 or n > num_citations})
+            if invalid_cites:
+                warnings.append(
+                    {
+                        "kind": "invalid_citation",
+                        "message": f"回答包含不存在的引用编号 {invalid_cites}（有效范围 1~{num_citations}）。",
+                    }
+                )
 
-        # Flag missing citations if answer is substantive and NOT a refusal
-        is_refusal_phrase = any(
-            kw in answer for kw in ("未找到相关依据", "没有找到相关", "无法回答", "请确认具体型号")
-        )
-        missing_cites = num_citations > 0 and not cited_nums and not is_refusal_phrase and len(answer.strip()) > 30
-        if missing_cites:
-            warnings.append(
-                {
-                    "kind": "missing_citation",
-                    "message": "回答缺少 [n] 来源引用脚标，请结合下方原文切片核验。",
-                }
+            # Flag missing citations if answer is substantive and NOT a refusal
+            is_refusal_phrase = any(
+                kw in answer for kw in ("未找到相关依据", "没有找到相关", "无法回答", "请确认具体型号")
             )
+            missing_cites = (
+                num_citations > 0 and not cited_nums and not is_refusal_phrase and len(answer.strip()) > 30
+            )
+            if missing_cites:
+                warnings.append(
+                    {
+                        "kind": "missing_citation",
+                        "message": "回答缺少 [n] 来源引用脚标，请结合下方原文切片核验。",
+                    }
+                )
 
         # 2. Verify physical electrical quantities with full unit/range/Chinese normalization
         ctx_quantities = extract_canonical_quantities(combined_ctx)

@@ -246,6 +246,18 @@ class Settings(BaseSettings):
     vlm_unload_after_batch: bool = Field(default=True)
     vlm_request_timeout_sec: float = Field(default=90.0)
 
+    # V2.3/V2.6 智能分级路由与轨道 B/C 灰度开关（默认全关，保证 v1 零回归）
+    enable_intent_router: bool = Field(default=False)
+    enable_vlm_fallback_explain: bool = Field(default=False)
+    enable_controlled_react: bool = Field(default=False)
+    router_min_confidence: float = Field(default=0.85, ge=0.5, le=1.0)
+    track_b_min_ocr_chars: int = Field(default=15, ge=1)
+    track_b_min_ocr_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
+    cloud_gateway_url: str = Field(default="")
+    cloud_allowed_roles: str = Field(
+        default="field_engineer,rd_engineer,doc_admin,super_admin"
+    )
+
     @model_validator(mode="after")
     def validate_security_and_budgets(self) -> "Settings":
         # 1. Single fixed JWT algorithm HS256
@@ -297,6 +309,14 @@ class Settings(BaseSettings):
                 "Use Apache-2.0 Qwen2.5-VL-7B (e.g. qwen2.5vl:7b) instead."
             )
 
+        # 7. V2.6 Route & Track B/C feature flag dependency guards
+        if (self.enable_vlm_fallback_explain or self.enable_controlled_react) and not self.enable_intent_router:
+            raise ValueError(
+                "ENABLE_VLM_FALLBACK_EXPLAIN or ENABLE_CONTROLLED_REACT requires ENABLE_INTENT_ROUTER=true."
+            )
+        if self.enable_controlled_react and not (self.cloud_gateway_url or "").strip():
+            raise ValueError("ENABLE_CONTROLLED_REACT=true requires a non-empty CLOUD_GATEWAY_URL.")
+
         return self
 
     @property
@@ -346,6 +366,10 @@ class Settings(BaseSettings):
     @property
     def trusted_proxy_ip_set(self) -> Set[str]:
         return {ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()}
+
+    @property
+    def cloud_allowed_role_set(self) -> Set[str]:
+        return {r.strip().lower() for r in self.cloud_allowed_roles.split(",") if r.strip()}
 
 
 @lru_cache(maxsize=1)

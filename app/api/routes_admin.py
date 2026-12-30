@@ -163,6 +163,7 @@ async def list_traces(
                 await cur.execute(
                     """
                     SELECT trace_id, created_at, user_id, max_sensitivity, query_path,
+                           route_track, router_confidence, cloud_consent, gateway_decision, fallback_reason,
                            detected_models, crag_retried, degraded_retrieval_only,
                            ambiguous_clarification, refused, verification_warnings,
                            ttft_ms, total_ms, prompt_tokens, completion_tokens, redacted_summary
@@ -183,6 +184,7 @@ async def list_traces(
                 await cur.execute(
                     """
                     SELECT trace_id, created_at, max_sensitivity, query_path,
+                           route_track, router_confidence, fallback_reason,
                            detected_models, crag_retried, degraded_retrieval_only,
                            refused, verification_warnings, ttft_ms, total_ms, redacted_summary
                     FROM query_traces

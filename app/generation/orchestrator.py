@@ -23,8 +23,13 @@ from app.core.metrics import (
     VERIFIER_WARNINGS_TOTAL,
 )
 from app.core.security import FieldCipher, OutboundGuard
+from app.generation.intent_router import RouteDecision, classify_intent
 from app.generation.llm_client import LocalLLMClient
-from app.generation.prompts import build_budgeted_messages, format_citations_and_context
+from app.generation.prompts import (
+    build_budgeted_messages,
+    build_track_b_diagram_messages,
+    format_citations_and_context,
+)
 from app.generation.query_processor import QueryProcessor
 from app.generation.verifier import DeterministicVerifier
 from app.ingestion.model_matcher import ModelMatcher
@@ -97,6 +102,7 @@ class RagOrchestrator:
         vlm = build_vlm_provider(self.settings, self._guard)
 
         ocr_text = ""
+        ocr_text_full = ""
         ocr_conf = 0.0
         ocr_engine = ""
         if not isinstance(ocr, NoopOcrProvider): # 如果不是无操作OCR使用者
@@ -108,7 +114,8 @@ class RagOrchestrator:
                     confidence_threshold=self.settings.ocr_confidence_threshold,
                 )
                 if res.text:
-                    ocr_text = res.text[:350]
+                    ocr_text_full = res.text.strip()
+                    ocr_text = ocr_text_full[:350]
                     ocr_conf = res.confidence # 平均置信度
                     ocr_engine = res.engine # 谁操作的
             except Exception as exc:
@@ -134,11 +141,17 @@ class RagOrchestrator:
                         "status": "ocr_vlm_hybrid",
                         "engine": f"{ocr_engine} + {cap.vlm_model}",
                         "confidence": ocr_conf,
+                        "ocr_confidence": ocr_conf,
+                        "ocr_text_full": ocr_text_full,
+                        "vlm_caption": cap.caption_text,
                         "extracted_hint": f"{cap.caption_text}\n[OCR精确文字] {ocr_text}",
                     }
                 return {
                     "status": "vlm_ok",
                     "engine": cap.vlm_model,
+                    "ocr_confidence": 0.0,
+                    "ocr_text_full": "",
+                    "vlm_caption": cap.caption_text,
                     "extracted_hint": cap.caption_text[:500],
                 }
             except Exception as exc:
@@ -148,11 +161,17 @@ class RagOrchestrator:
                         "status": "ocr_ok",
                         "engine": ocr_engine,
                         "confidence": ocr_conf,
+                        "ocr_confidence": ocr_conf,
+                        "ocr_text_full": ocr_text_full,
+                        "vlm_caption": "",
                         "extracted_hint": ocr_text,
                     }
                 return {
                     "status": "vlm_error",
                     "engine": getattr(vlm, "model_name", "vlm"),
+                    "ocr_confidence": 0.0,
+                    "ocr_text_full": "",
+                    "vlm_caption": "",
                     "extracted_hint": "",
                     "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
                 }
@@ -162,12 +181,18 @@ class RagOrchestrator:
                 "status": "ocr_ok",
                 "engine": ocr_engine,
                 "confidence": ocr_conf,
+                "ocr_confidence": ocr_conf,
+                "ocr_text_full": ocr_text_full,
+                "vlm_caption": "",
                 "extracted_hint": ocr_text,
             }
 
         return {
             "status": "unconfigured",
             "engine": "none",
+            "ocr_confidence": 0.0,
+            "ocr_text_full": "",
+            "vlm_caption": "",
             "extracted_hint": "",
             "message": "已接收现场图片；当前未启用本地 OCR/VLM 引擎，已按您的文字描述完成检索。",
         }
@@ -191,6 +216,23 @@ class RagOrchestrator:
         trace_created_at = datetime.now(timezone.utc)
         v_mode = verification_mode or self.settings.verification_mode
         worker_pid = str(os.getpid())
+
+        # 纯 CPU 意图判定（零 LLM 队列占用；未开启开关时保守默认轨道 A）
+        if self.settings.enable_intent_router:
+            route_decision = classify_intent(
+                query,
+                has_image=bool(image_base64),
+                min_confidence=self.settings.router_min_confidence,
+            )
+        else:
+            route_decision = RouteDecision(
+                track="A", intent="general", confidence=1.0, reason="router_disabled"
+            )
+        final_route_track = "A"
+        router_confidence = route_decision.confidence
+        cloud_consent = False
+        gateway_decision = ""
+        fallback_reason = ""
 
         # 第一个会话 确保会话存在（归当前用户所有）
         if not session_id:
@@ -419,6 +461,11 @@ class RagOrchestrator:
                 total_ms=total_ms, 
                 prompt_tokens=0, #0消耗
                 completion_tokens=0, 
+                route_track="A",
+                router_confidence=router_confidence,
+                cloud_consent=cloud_consent,
+                gateway_decision=gateway_decision,
+                fallback_reason="PERMISSION_DENIED",
             )# 把拒答请求存入PG库中
             CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc() # 结果=拒答个数
             yield format_sse(
@@ -429,6 +476,11 @@ class RagOrchestrator:
                     "message_id": msg_id,
                     "session_id": session_id,
                     "total_ms": total_ms,
+                    "route_track": "A",
+                    "router_confidence": router_confidence,
+                    "cloud_consent": cloud_consent,
+                    "gateway_decision": gateway_decision,
+                    "fallback_reason": "PERMISSION_DENIED",
                 },
             )# 带上拒答的消息ID和耗时
             return
@@ -449,6 +501,167 @@ class RagOrchestrator:
                     "当前知识库中未检索到与该问题直接相关的说明书依据，系统已拦截低相关性或无关手册召回以防误导。"
                     "请确认设备型号拼写，或联系文档管理员（doc_admin）及相关业务人员更新补充对应手册。"
                 )
+
+            # Track B（VLM 图面解读降级润色）：物理隔离于 permission_blocked 之后，仅允许在
+            # DOCUMENT_NOT_FOUND / BELOW_RERANK_THRESHOLD 且高置信低风险看图意图下触发。
+            tb_prompt_tokens = 0
+            tb_completion_tokens = 0
+            tb_queued_ms = 0
+            tb_ttft_ms: Optional[int] = None
+            tb_verification_warnings: List[Dict[str, Any]] = []
+
+            can_try_track_b = (
+                self.settings.enable_intent_router
+                and self.settings.enable_vlm_fallback_explain
+                and refusal_reason in ("DOCUMENT_NOT_FOUND", "BELOW_RERANK_THRESHOLD")
+                and image_analysis is not None
+                and route_decision.intent == "diagram_overview"
+                and route_decision.confidence >= self.settings.router_min_confidence
+            )
+            if can_try_track_b:
+                ocr_full = str(image_analysis.get("ocr_text_full") or "").strip()
+                ocr_conf = float(image_analysis.get("ocr_confidence") or 0.0)
+                vlm_caption = str(image_analysis.get("vlm_caption") or "").strip()
+
+                if (
+                    len(ocr_full) < self.settings.track_b_min_ocr_chars
+                    or ocr_conf < self.settings.track_b_min_ocr_confidence
+                ):
+                    fallback_reason = "UNREADABLE_IMAGE"
+                else:
+                    tb_budgeted = build_track_b_diagram_messages(
+                        settings=self.settings,
+                        query=query,
+                        ocr_full=ocr_full,
+                        vlm_caption=vlm_caption,
+                    )
+                    tb_prompt_tokens = tb_budgeted.estimated_prompt_tokens
+                    tb_chunks: List[str] = []
+                    tb_queued_events: List[str] = []
+                    tb_llm_failed = False
+
+                    async def _on_tb_queued(pos: int) -> None:
+                        tb_queued_events.append(
+                            format_sse(
+                                "queued",
+                                {
+                                    "position": pos,
+                                    "message": f"当前推理服务繁忙，您的图纸解读请求正在排队（第 {pos} 位）...",
+                                },
+                            )
+                        )
+
+                    try:
+                        async with self.pg.acquire_llm_slot(
+                            user_id=user.user_id, worker_pid=worker_pid, on_queued=_on_tb_queued
+                        ) as q_ms:
+                            for qev in tb_queued_events:
+                                yield qev
+                            tb_queued_ms = q_ms
+                            async for delta, usage in self.llm.stream_chat(
+                                messages=tb_budgeted.messages,
+                                max_tokens=tb_budgeted.max_output_tokens,
+                            ):
+                                if delta:
+                                    if tb_ttft_ms is None:
+                                        tb_ttft_ms = int((time.monotonic() - t_start) * 1000)
+                                    tb_chunks.append(delta)
+                                if usage:
+                                    if usage.get("prompt_tokens"):
+                                        tb_prompt_tokens = usage["prompt_tokens"]
+                                    if usage.get("completion_tokens"):
+                                        tb_completion_tokens = usage["completion_tokens"]
+                    except (ConcurrencyQueueTimeoutError, Exception) as exc:
+                        tb_llm_failed = True
+                        fallback_reason = f"TRACK_B_LLM_ERROR:{type(exc).__name__}"
+                        logger.warning("Track B diagram explanation LLM failed; falling back to v1 refusal: %s", exc)
+
+                    if not tb_llm_failed:
+                        draft_answer = "".join(tb_chunks).strip()
+                        if not draft_answer:
+                            fallback_reason = "TRACK_B_EMPTY_ANSWER"
+                        else:
+                            # 传给 verifier 的 context_texts 为完整未截断 ocr_full，并纳入本轮用户提问白名单
+                            tb_report = self.verifier.verify(
+                                answer=draft_answer,
+                                context_texts=[ocr_full],
+                                num_citations=0,
+                                strict_mode=True,
+                                extra_allowed_texts=[query],
+                                require_citations=False,
+                            )
+                            tb_verification_warnings = tb_report.warnings
+                            for w in tb_verification_warnings:
+                                VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
+
+                            if tb_report.strict_should_downgrade:
+                                VERIFIER_WARNINGS_TOTAL.labels(kind="strict_downgrade").inc()
+                                fallback_reason = "TRACK_B_STRICT_BLOCKED"
+                            else:
+                                final_route_track = "B"
+                                track_b_banner = {
+                                    "severity": "WARNING",
+                                    "text": "当前回答仅基于图面视觉识别整理，知识库暂未收录对应原厂手册，严禁直接作为现场接线或调参依据。",
+                                    "file_name": "现场图纸视觉识别",
+                                    "page_num": None,
+                                }
+                                yield format_sse(
+                                    "safety_warning",
+                                    {"expanded": [track_b_banner], "collapsed": []},
+                                )
+                                yield format_sse("token", {"delta": draft_answer})
+                                yield format_sse("verification", tb_report.to_dict())
+
+                                total_ms = int((time.monotonic() - t_start) * 1000)
+                                msg_id = await self._persist_final(
+                                    user=user,
+                                    session_id=session_id,
+                                    trace_id=trace_id,
+                                    trace_created_at=trace_created_at,
+                                    pq=pq,
+                                    query_path=query_path,
+                                    outcome=outcome,
+                                    crag_retried=crag_retried,
+                                    degraded=False,
+                                    queued_ms=tb_queued_ms,
+                                    clarify=False,
+                                    refused=False,
+                                    answer=draft_answer,
+                                    safety_warnings=[track_b_banner],
+                                    citations=[],
+                                    verification_warnings=tb_verification_warnings,
+                                    ttft_ms=tb_ttft_ms,
+                                    total_ms=total_ms,
+                                    prompt_tokens=tb_prompt_tokens,
+                                    completion_tokens=tb_completion_tokens,
+                                    route_track="B",
+                                    router_confidence=router_confidence,
+                                    cloud_consent=cloud_consent,
+                                    gateway_decision=gateway_decision,
+                                    fallback_reason="",
+                                )
+                                CHAT_REQUESTS_TOTAL.labels(outcome="ok", path="track_b").inc()
+                                yield format_sse(
+                                    "done",
+                                    {
+                                        "trace_id": trace_id,
+                                        "trace_created_at": trace_created_at.isoformat(),
+                                        "message_id": msg_id,
+                                        "session_id": session_id,
+                                        "ttft_ms": tb_ttft_ms,
+                                        "total_ms": total_ms,
+                                        "prompt_tokens": tb_prompt_tokens,
+                                        "completion_tokens": tb_completion_tokens,
+                                        "degraded": False,
+                                        "route_track": "B",
+                                        "router_confidence": router_confidence,
+                                        "cloud_consent": cloud_consent,
+                                        "gateway_decision": gateway_decision,
+                                        "fallback_reason": "",
+                                    },
+                                )
+                                return
+
             yield format_sse(
                 "refused",
                 {
@@ -468,17 +681,22 @@ class RagOrchestrator:
                 outcome=outcome,
                 crag_retried=crag_retried,
                 degraded=False,
-                queued_ms=0,
+                queued_ms=tb_queued_ms,
                 clarify=False,
                 refused=True, # 拒答
                 answer=refusal_msg, # 存下拒答话术
                 safety_warnings=[],
                 citations=[],
-                verification_warnings=[],
-                ttft_ms=None,
+                verification_warnings=tb_verification_warnings,
+                ttft_ms=tb_ttft_ms,
                 total_ms=total_ms,
-                prompt_tokens=0,
-                completion_tokens=0,
+                prompt_tokens=tb_prompt_tokens,
+                completion_tokens=tb_completion_tokens,
+                route_track=final_route_track,
+                router_confidence=router_confidence,
+                cloud_consent=cloud_consent,
+                gateway_decision=gateway_decision,
+                fallback_reason=fallback_reason,
             ) # 把拒答信息和耗时存入PG库中
             CHAT_REQUESTS_TOTAL.labels(outcome="refused", path=query_path).inc() # 结果=拒答次数
             yield format_sse(
@@ -488,7 +706,15 @@ class RagOrchestrator:
                     "trace_created_at": trace_created_at.isoformat(),
                     "message_id": msg_id,
                     "session_id": session_id,
+                    "ttft_ms": tb_ttft_ms,
                     "total_ms": total_ms,
+                    "prompt_tokens": tb_prompt_tokens,
+                    "completion_tokens": tb_completion_tokens,
+                    "route_track": final_route_track,
+                    "router_confidence": router_confidence,
+                    "cloud_consent": cloud_consent,
+                    "gateway_decision": gateway_decision,
+                    "fallback_reason": fallback_reason,
                 },
             )# 带上拒答的消息ID和耗时
             return
@@ -526,6 +752,11 @@ class RagOrchestrator:
                 total_ms=total_ms,
                 prompt_tokens=0,
                 completion_tokens=0,
+                route_track=final_route_track,
+                router_confidence=router_confidence,
+                cloud_consent=cloud_consent,
+                gateway_decision=gateway_decision,
+                fallback_reason=fallback_reason,
             )# 把拒答请求存入PG库中
             CHAT_REQUESTS_TOTAL.labels(outcome="clarify", path=query_path).inc() # 结果=拒答请求次数
             yield format_sse(
@@ -536,6 +767,11 @@ class RagOrchestrator:
                     "message_id": msg_id,
                     "session_id": session_id,
                     "total_ms": total_ms,
+                    "route_track": final_route_track,
+                    "router_confidence": router_confidence,
+                    "cloud_consent": cloud_consent,
+                    "gateway_decision": gateway_decision,
+                    "fallback_reason": fallback_reason,
                 },
             )# 带上拒答的消息ID和耗时
             return 
@@ -646,7 +882,8 @@ class RagOrchestrator:
                 context_texts=ctx_texts,
                 num_citations=len(citations),
                 strict_mode=(v_mode == "strict"),
-            ) # 验证答案是否符合上下文和安全规范
+                extra_allowed_texts=[query],
+            ) # 验证答案是否符合上下文和安全规范（纳入本轮用户提问数值白名单防 22mA 误拦）
             verification_warnings = report.warnings # 获取验证警告
             for w in verification_warnings: # 统计验证警告的种类
                 VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
@@ -689,6 +926,11 @@ class RagOrchestrator:
             total_ms=total_ms,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            route_track=final_route_track,
+            router_confidence=router_confidence,
+            cloud_consent=cloud_consent,
+            gateway_decision=gateway_decision,
+            fallback_reason=fallback_reason,
         ) # 把最终的答案和相关信息存入PG库中
 
         final_outcome = "degraded" if degraded else "ok" # 如果降级了 就标记为degraded 否则ok
@@ -705,6 +947,11 @@ class RagOrchestrator:
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "degraded": degraded,
+                "route_track": final_route_track,
+                "router_confidence": router_confidence,
+                "cloud_consent": cloud_consent,
+                "gateway_decision": gateway_decision,
+                "fallback_reason": fallback_reason,
             },
         ) # 最终输出完成事件给前端 包含消息ID和耗时等信息
     @staticmethod
@@ -779,6 +1026,13 @@ class RagOrchestrator:
         total_ms: int,
         prompt_tokens: int,
         completion_tokens: int,
+        route_track: str = "A",
+        router_confidence: Optional[float] = None,
+        cloud_consent: bool = False,
+        gateway_decision: str = "",
+        react_steps: int = 0,
+        react_tool_calls: int = 0,
+        fallback_reason: str = "",
     ) -> str:
         msg_id = await self.pg.save_message(
             session_id=session_id,
@@ -818,6 +1072,13 @@ class RagOrchestrator:
                 "completion_tokens": completion_tokens,
                 "answer": answer,
                 "citations": citations,
+                "route_track": route_track,
+                "router_confidence": router_confidence,
+                "cloud_consent": cloud_consent,
+                "gateway_decision": gateway_decision,
+                "react_steps": react_steps,
+                "react_tool_calls": react_tool_calls,
+                "fallback_reason": fallback_reason,
             }
         ) # 把查询trace信息存入PG库中
         return msg_id

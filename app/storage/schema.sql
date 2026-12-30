@@ -307,6 +307,13 @@ CREATE TABLE IF NOT EXISTS query_traces (
     enc_key_version             TEXT,
     encrypted_sensitive_payload BYTEA,
     redacted_summary            TEXT NOT NULL DEFAULT '',
+    route_track                 TEXT NOT NULL DEFAULT 'A',
+    router_confidence           REAL,
+    cloud_consent               BOOLEAN NOT NULL DEFAULT FALSE,
+    gateway_decision            TEXT NOT NULL DEFAULT '',
+    react_steps                 SMALLINT NOT NULL DEFAULT 0,
+    react_tool_calls            SMALLINT NOT NULL DEFAULT 0,
+    fallback_reason             TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (trace_id, created_at)
 ) PARTITION BY RANGE (created_at);
 

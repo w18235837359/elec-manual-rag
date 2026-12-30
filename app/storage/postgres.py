@@ -1296,10 +1296,13 @@ class PostgresRepository:
                         degraded_retrieval_only, queued_ms, ambiguous_clarification,
                         refused, verification_warnings, ttft_ms, total_ms,
                         prompt_tokens, completion_tokens, answer, citations,
-                        enc_key_version, encrypted_sensitive_payload, redacted_summary
+                        enc_key_version, encrypted_sensitive_payload, redacted_summary,
+                        route_track, router_confidence, cloud_consent, gateway_decision,
+                        react_steps, react_tool_calls, fallback_reason
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s
                     )
                     """,
                     (
@@ -1330,6 +1333,13 @@ class PostgresRepository:
                         enc_ver,
                         enc_blob,
                         summary,
+                        str(trace.get("route_track") or "A"),
+                        trace.get("router_confidence"),
+                        bool(trace.get("cloud_consent", False)),
+                        str(trace.get("gateway_decision") or ""),
+                        int(trace.get("react_steps", 0)),
+                        int(trace.get("react_tool_calls", 0)),
+                        str(trace.get("fallback_reason") or ""),
                     ),
                 ) # 写入PG库
             await conn.commit()
