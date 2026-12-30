@@ -372,6 +372,7 @@ class RagOrchestrator:
                     num_citations=len(citations),
                     strict_mode=True,
                     extra_allowed_texts=[query],
+                    context_meta=tc_outcome.parents,
                 )
                 for w in tc_report.warnings:
                     VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
@@ -379,11 +380,25 @@ class RagOrchestrator:
                 final_tc_answer = react_res.answer
                 if tc_report.strict_should_downgrade:
                     VERIFIER_WARNINGS_TOTAL.labels(kind="strict_downgrade").inc()
-                    fallback_reason = "TRACK_C_STRICT_BLOCKED"
-                    final_tc_answer = (
-                        "【安全合规拦截】外部跨手册综合回答中包含未在原版说明书证据中匹配的电气数值、故障码或无效引用，"
-                        "为防止误导，系统已拦截该段文本。请直接查看上方安全警示及下方原版手册引用切片。"
+                    fallback_reason = (
+                        "TRACK_C_VALUE_CONFLICT_OMITTED"
+                        if tc_report.value_conflicts
+                        and not (tc_report.ungrounded_params or tc_report.ungrounded_codes or tc_report.invalid_citations)
+                        else "TRACK_C_STRICT_BLOCKED"
                     )
+                    if fallback_reason == "TRACK_C_VALUE_CONFLICT_OMITTED":
+                        conflict_hint = "；".join(
+                            w["message"] for w in tc_report.warnings if w.get("kind") == "omitted_conflicting_value"
+                        )
+                        final_tc_answer = (
+                            f"【安全合规拦截 · 检测到同手册数值冲突】{conflict_hint}"
+                            " 为防止遗漏关键差异引发误操作，系统已拦截单值回答，请直接核对下方原版手册引用切片。"
+                        )
+                    else:
+                        final_tc_answer = (
+                            "【安全合规拦截】外部跨手册综合回答中包含未在原版说明书证据中匹配的电气数值、故障码或无效引用，"
+                            "为防止误导，系统已拦截该段文本。请直接查看上方安全警示及下方原版手册引用切片。"
+                        )
 
                 yield format_sse("token", {"delta": final_tc_answer})
                 yield format_sse("verification", tc_report.to_dict())
@@ -1131,7 +1146,8 @@ class RagOrchestrator:
                 num_citations=len(citations),
                 strict_mode=(v_mode == "strict"),
                 extra_allowed_texts=[query],
-            ) # 验证答案是否符合上下文和安全规范（纳入本轮用户提问数值白名单防 22mA 误拦）
+                context_meta=outcome.parents,
+            ) # 验证答案是否符合上下文和安全规范（纳入本轮用户提问数值白名单与同手册多数值冲突检测）
             verification_warnings = report.warnings # 获取验证警告
             for w in verification_warnings: # 统计验证警告的种类
                 VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
@@ -1139,10 +1155,22 @@ class RagOrchestrator:
             if report.strict_should_downgrade: # 如果严格模式下验证失败 就降级为仅检索模式
                 strict_downgraded = True
                 VERIFIER_WARNINGS_TOTAL.labels(kind="strict_downgrade").inc()
-                full_answer = (
-                    "【严格安全模式拦截】模型生成的回复中存在未在召回说明书原文中匹配到的电气数值或非法引用，"
-                    "为保障电气操作安全，已拦截生成文本。请直接查看上方安全警示及下方原版手册引用切片。"
-                )
+                if (
+                    report.value_conflicts
+                    and not (report.ungrounded_params or report.ungrounded_codes or report.invalid_citations)
+                ):
+                    conflict_hint = "；".join(
+                        w["message"] for w in report.warnings if w.get("kind") == "omitted_conflicting_value"
+                    )
+                    full_answer = (
+                        f"【严格安全模式拦截 · 检测到同手册数值冲突】{conflict_hint}"
+                        " 为保障电气操作安全，已拦截单值回答，请直接核对上方安全警示及下方原版手册引用切片。"
+                    )
+                else:
+                    full_answer = (
+                        "【严格安全模式拦截】模型生成的回复中存在未在召回说明书原文中匹配到的电气数值或非法引用，"
+                        "为保障电气操作安全，已拦截生成文本。请直接查看上方安全警示及下方原版手册引用切片。"
+                    )
                 yield format_sse("token", {"delta": full_answer}) # 如果严格模式下验证失败 就直接输出拦截提示
             elif v_mode == "strict":
                 # 严格模式通过验证 -> 输出已缓冲的验证答案

@@ -560,3 +560,95 @@ async def test_orchestrator_track_b_vlm_only_fallback_succeeds() -> None:
     assert "token" in ev_names
     assert "refused" not in ev_names
     assert dict(events)["done"]["route_track"] == "B"
+
+
+def test_verifier_detects_same_manual_value_conflict_when_omitted() -> None:
+    v = DeterministicVerifier()
+    contexts = [
+        "控制板端子表：AI1 输入范围为 0V~10V / 0mA~20mA，输入阻抗 500Ω。",
+        "参数说明章节：AI1 模拟量输入可设置为 0V~10V 或 4mA~20mA。",
+    ]
+    meta = [
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 34, "page_end": 34},
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 98, "page_end": 98},
+    ]
+    # Model picked only ONE conflicting current range (4mA~20mA), omitting 0mA~20mA
+    rep = v.verify(
+        answer="根据手册说明，AI1 模拟量电流输入范围为 4mA~20mA [2]。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is False
+    assert rep.strict_should_downgrade is True
+    assert len(rep.value_conflicts) == 1
+    vc = rep.value_conflicts[0]
+    assert vc["anchor"] == "AI1"
+    assert "P.34" in vc["pages"] and "P.98" in vc["pages"]
+    assert any(w["kind"] == "omitted_conflicting_value" for w in rep.warnings)
+
+
+def test_verifier_passes_when_all_conflicting_values_listed_side_by_side() -> None:
+    v = DeterministicVerifier()
+    contexts = [
+        "控制板端子表：AI1 输入范围为 0V~10V / 0mA~20mA。",
+        "参数说明章节：AI1 模拟量输入可为 0V~10V 或 4mA~20mA。",
+    ]
+    meta = [
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 34, "page_end": 34},
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 98, "page_end": 98},
+    ]
+    rep = v.verify(
+        answer="手册两处对 AI1 电流范围表述不一致：端子表为 0mA~20mA [1]，参数说明为 4mA~20mA [2]，电压均为 0V~10V。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is True
+    assert rep.strict_should_downgrade is False
+    assert rep.value_conflicts == []
+
+
+def test_verifier_does_not_flag_cross_manual_normal_differences() -> None:
+    v = DeterministicVerifier()
+    contexts = [
+        "MD310 端子说明：AI1 输入范围为 0mA~20mA。",
+        "CP320 端子说明：AI1 输入范围为 4mA~20mA。",
+    ]
+    meta = [
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 34, "page_end": 34},
+        {"doc_id": "doc_cp320", "file_name": "cp320.pdf", "page_start": 62, "page_end": 62},
+    ]
+    rep = v.verify(
+        answer="MD310 的 AI1 支持 0mA~20mA [1]。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is True
+    assert rep.value_conflicts == []
+
+
+def test_verifier_does_not_cross_bleed_different_anchors_or_unmentioned_anchor() -> None:
+    v = DeterministicVerifier()
+    contexts = [
+        "端子定义：AI1 为 0mA~20mA；AI2 为 4mA~20mA；断电等待 10 min 后检修。",
+        "安全规范：断电等待 10 分钟后可拆盖。",
+    ]
+    meta = [
+        {"doc_id": "doc_a", "file_name": "a.pdf", "page_start": 10, "page_end": 10},
+        {"doc_id": "doc_a", "file_name": "a.pdf", "page_start": 11, "page_end": 11},
+    ]
+    # Different anchors (AI1 vs AI2) and equivalent units (10 min vs 10 分钟) -> ZERO false positives
+    rep = v.verify(
+        answer="AI1 支持 0mA~20mA [1]，断电等待 10 分钟后可检修 [2]。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is True
+    assert rep.value_conflicts == []
