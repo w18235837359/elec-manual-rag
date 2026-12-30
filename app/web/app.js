@@ -699,6 +699,62 @@ async function inspectTrace(traceId) {
   `;
 }
 
+function renderImageAnalysisNotice(ia) {
+  if (!ia) return "";
+  if (ia.status === "ocr_vlm_hybrid" || ia.status === "ocr_ok" || ia.status === "vlm_ok") {
+    const modeLabel =
+      ia.status === "ocr_vlm_hybrid"
+        ? "OCR + VLM 混合识图"
+        : ia.status === "ocr_ok"
+          ? "OCR 识图"
+          : "VLM 视觉识图";
+    const ocrConfNum = Number(ia.ocr_confidence || 0);
+    const confBadge =
+      ocrConfNum > 0
+        ? ` · OCR 置信度 <b>${Math.round(ocrConfNum * 100)}%</b>`
+        : "";
+    const vlmText = String(ia.vlm_caption || "").trim();
+    const ocrText = String(ia.ocr_text_full || "").trim();
+    const fallbackHint = String(ia.extracted_hint || "").trim();
+
+    const sections = [];
+    if (vlmText) {
+      sections.push(
+        `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);">` +
+          `<div style="font-size:11.5px;color:#34d399;font-weight:600;margin-bottom:3px;">视觉图注（仅用于检索定位）</div>` +
+          `<div style="font-size:12.5px;line-height:1.55;white-space:pre-wrap;">${escapeHtml(vlmText)}</div>` +
+          `</div>`
+      );
+    }
+    if (ocrText) {
+      sections.push(
+        `<div style="margin-top:6px;padding:8px 10px;border-radius:6px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.08);">` +
+          `<div style="font-size:11.5px;color:var(--muted);font-weight:600;margin-bottom:3px;">OCR 原始提取文字（${ocrText.length} 字 · 仅供参考）</div>` +
+          `<div style="font-size:12px;line-height:1.55;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--text-secondary);max-height:160px;overflow:auto;">${escapeHtml(ocrText)}</div>` +
+          `</div>`
+      );
+    }
+    if (!sections.length && fallbackHint) {
+      sections.push(
+        `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:12.5px;line-height:1.55;white-space:pre-wrap;">${escapeHtml(fallbackHint)}</div>`
+      );
+    }
+
+    const totalInfo = ocrText ? ` · 提取 ${ocrText.length} 字` : "";
+    return `<details class="verify-banner ok" data-keep-img-notice="1" style="display:block;padding:8px 12px;cursor:pointer;">
+      <summary style="list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;">
+        <span>📷 <b>${modeLabel}完成</b>${confBadge}${totalInfo} <span style="opacity:0.7;font-size:11.5px;">(${escapeHtml(ia.engine || "local")})</span></span>
+        <span style="font-size:11.5px;opacity:0.85;white-space:nowrap;">展开原始明细 ▾</span>
+      </summary>
+      ${sections.join("")}
+    </details>`;
+  }
+  if (ia.message) {
+    return `<div class="verify-banner warn" data-keep-img-notice="1">📷 ${escapeHtml(ia.message)}</div>`;
+  }
+  return "";
+}
+
 async function sendChat(queryText, allowCloud = false) {
   const listEl = document.getElementById("message-list");
   if (listEl.querySelector(".welcome-hero")) listEl.innerHTML = "";
@@ -820,16 +876,9 @@ async function sendChat(queryText, allowCloud = false) {
         traceId = data.trace_id;
         state.currentSessionId = data.session_id;
         if (data.image_analysis) {
-          const ia = data.image_analysis;
           const noticeEl = aMsg.querySelector(".slot-notice");
           if (noticeEl) {
-            if (ia.status === "ocr_vlm_hybrid") {
-              noticeEl.innerHTML = `<div class="verify-banner ok">📷 OCR + VLM 混合识图成功（${escapeHtml(ia.engine)}）：${escapeHtml(ia.extracted_hint || "")}</div>`;
-            } else if (ia.status === "ocr_ok" || ia.status === "vlm_ok") {
-              noticeEl.innerHTML = `<div class="verify-banner ok">📷 识图成功（${escapeHtml(ia.engine)}）：${escapeHtml(ia.extracted_hint || "")}</div>`;
-            } else if (ia.message) {
-              noticeEl.innerHTML = `<div class="verify-banner warn">📷 ${escapeHtml(ia.message)}</div>`;
-            }
+            noticeEl.innerHTML = renderImageAnalysisNotice(data.image_analysis);
           }
         }
         setStep("auth", "done");
@@ -843,7 +892,10 @@ async function sendChat(queryText, allowCloud = false) {
         setStep("safety", "done");
         setStep("gen", "active");
       } else if (evName === "token") {
-        aMsg.querySelector(".slot-notice").innerHTML = "";
+        const noticeEl = aMsg.querySelector(".slot-notice");
+        if (noticeEl && !noticeEl.querySelector("[data-keep-img-notice]")) {
+          noticeEl.innerHTML = "";
+        }
         accumulated += data.delta;
         aMsg.querySelector(".slot-body").innerHTML = renderSafeMarkdown(accumulated, msgKey);
       } else if (evName === "refused" || evName === "degraded") {
