@@ -152,8 +152,8 @@ class CloudGatewayClient:
 class ControlledReactRunner:
     """Executes bounded multi-step Track-C ReAct evidence gathering and gateway synthesis."""
 
-    MAX_EVIDENCES_PER_TOOL_CALL = 4
-    MAX_TOTAL_UNIQUE_EVIDENCES = 8
+    MAX_EVIDENCES_PER_TOOL_CALL = 2
+    MAX_TOTAL_UNIQUE_EVIDENCES = 10
 
     def __init__(
         self,
