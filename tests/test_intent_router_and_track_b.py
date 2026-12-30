@@ -524,3 +524,39 @@ async def test_fresh_image_skips_multi_turn_rewrite_contamination() -> None:
     assert pq.query_path == "first_turn"
     assert pq.was_rewritten is False
     assert "ABB" in pq.detected_brands
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_track_b_vlm_only_fallback_succeeds() -> None:
+    orch, pg, llm = _make_orchestrator(
+        llm_reply=(
+            "1. 图纸类型：ABB 变频器控制柜接线示意图。\n"
+            "2. 可见标识：包含主电路、24V 开关电源、触摸屏接口、L1/L2/L3 与电机 M1/M2 连接。\n"
+            "3. 缺失信息：知识库暂未收录 ABB 原厂手册，且本图分辨率较低，请以原厂手册为准。"
+        ),
+        image_analysis={
+            "status": "vlm_only",
+            "engine": "qwen3.5",
+            "confidence": 0.0,
+            "ocr_confidence": 0.0,
+            "ocr_text_full": "",
+            "vlm_caption": "图为ABB变频器接线图，含主电路、24V开关电源及触摸屏接口。可见L1/L2/L3/N/E端子与电机M1/M2连接。",
+            "extracted_hint": "[AI 生成图注] 图为ABB变频器接线图，含主电路、24V开关电源及触摸屏接口。",
+        },
+    )
+
+    chunks = [
+        c
+        async for c in orch.stream_answer(
+            user=_test_user(),
+            query="这个讲了什么",
+            image_base64=_FAKE_PNG_B64,
+        )
+    ]
+    events = _parse_sse_events(chunks)
+    ev_names = [n for n, _ in events]
+    assert llm.called == 1
+    assert "safety_warning" in ev_names
+    assert "token" in ev_names
+    assert "refused" not in ev_names
+    assert dict(events)["done"]["route_track"] == "B"

@@ -548,16 +548,24 @@ class RagOrchestrator:
                 ocr_conf = float(image_analysis.get("ocr_confidence") or 0.0)
                 vlm_caption = str(image_analysis.get("vlm_caption") or "").strip()
 
-                if (
-                    len(ocr_full) < self.settings.track_b_min_ocr_chars
-                    or ocr_conf < self.settings.track_b_min_ocr_confidence
-                ):
+                has_valid_ocr = (
+                    len(ocr_full) >= self.settings.track_b_min_ocr_chars
+                    and ocr_conf >= self.settings.track_b_min_ocr_confidence
+                )
+                has_valid_vlm = len(vlm_caption) >= 20
+
+                if not has_valid_ocr and not has_valid_vlm:
                     fallback_reason = "UNREADABLE_IMAGE"
                 else:
+                    ocr_for_prompt = (
+                        ocr_full
+                        if has_valid_ocr
+                        else "（本图分辨率偏低，本地 OCR 未提取到清晰文字，请仅基于下方视觉图注进行概览整理，严禁补充图注外的数值与参数）"
+                    )
                     tb_budgeted = build_track_b_diagram_messages(
                         settings=self.settings,
                         query=query,
-                        ocr_full=ocr_full,
+                        ocr_full=ocr_for_prompt,
                         vlm_caption=vlm_caption,
                     )
                     tb_prompt_tokens = tb_budgeted.estimated_prompt_tokens
@@ -606,10 +614,11 @@ class RagOrchestrator:
                         if not draft_answer:
                             fallback_reason = "TRACK_B_EMPTY_ANSWER"
                         else:
-                            # 传给 verifier 的 context_texts 为完整未截断 ocr_full，并纳入本轮用户提问白名单
+                            # 有达标 OCR 时严格以完整 ocr_full 为依据；纯 VLM 兜底时以 vlm_caption 为依据，严禁编造图注外数值
+                            tb_verify_contexts = [ocr_full] if has_valid_ocr else [vlm_caption]
                             tb_report = self.verifier.verify(
                                 answer=draft_answer,
-                                context_texts=[ocr_full],
+                                context_texts=tb_verify_contexts,
                                 num_citations=0,
                                 strict_mode=True,
                                 extra_allowed_texts=[query],
