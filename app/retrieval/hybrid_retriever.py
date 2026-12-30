@@ -160,6 +160,7 @@ class HybridRetriever:
         collection_alias: Optional[str] = None,
         dense_only: bool = False,
         enable_rerank: Optional[bool] = None,
+        cloud_egress_only: bool = False,
     ) -> RetrievalOutcome:
         t0 = time.monotonic()
 
@@ -168,6 +169,7 @@ class HybridRetriever:
             user=user,
             narrow_doc_ids=narrow_doc_ids,
             narrow_brands=narrow_brands,
+            cloud_egress_only=cloud_egress_only,
         )#查PG库
         if not allowed_doc_ids:# 没有直接返回最高密级和耗时
             elapsed = int((time.monotonic() - t0) * 1000)

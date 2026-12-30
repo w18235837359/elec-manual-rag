@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -30,7 +31,8 @@ from app.generation.prompts import (
     build_track_b_diagram_messages,
     format_citations_and_context,
 )
-from app.generation.query_processor import QueryProcessor
+from app.generation.query_processor import ProcessedQuery, QueryProcessor
+from app.generation.react_orchestrator import CloudGatewayClient, ControlledReactRunner
 from app.generation.verifier import DeterministicVerifier
 from app.ingestion.model_matcher import ModelMatcher
 from app.ingestion.multimodal import (
@@ -85,6 +87,7 @@ class RagOrchestrator:
         retriever: HybridRetriever,
         llm: LocalLLMClient,
         cipher: FieldCipher,
+        gateway_client: Optional[CloudGatewayClient] = None,
     ) -> None:
         self.settings = settings
         self.pg = pg
@@ -94,6 +97,12 @@ class RagOrchestrator:
         self.query_processor = QueryProcessor(llm)
         self.verifier = DeterministicVerifier()
         self._guard = OutboundGuard.from_settings(settings)
+        if gateway_client is not None:
+            self.gateway_client: Optional[CloudGatewayClient] = gateway_client
+        elif (settings.cloud_gateway_url or "").strip():
+            self.gateway_client = CloudGatewayClient(settings, self._guard)
+        else:
+            self.gateway_client = None
 
     async def _analyze_chat_image(self, image_base64: str) -> Dict[str, Any]:
         """通过 OCR 与 VLM 混合方式提取检索提示（OCR 用于锁定精确代码，VLM 用于理解布局）。"""
@@ -207,8 +216,9 @@ class RagOrchestrator:
         narrow_doc_ids: Optional[Sequence[str]] = None,
         verification_mode: Optional[str] = None,
         image_base64: Optional[str] = None,
+        allow_cloud: bool = False,
     ) -> AsyncIterator[str]:
-        """输出符合 TDD v2.2 契约的 SSE 格式事件。"""
+        """输出符合 TDD v2.2 / v2.6 契约的 SSE 格式事件。"""
         assert_can_query_business_rag(user)
 
         t_start = time.monotonic()
@@ -230,8 +240,10 @@ class RagOrchestrator:
             )
         final_route_track = "A"
         router_confidence = route_decision.confidence
-        cloud_consent = False
+        cloud_consent = bool(allow_cloud)
         gateway_decision = ""
+        react_steps = 0
+        react_tool_calls = 0
         fallback_reason = ""
 
         # 第一个会话 确保会话存在（归当前用户所有）
@@ -242,6 +254,208 @@ class RagOrchestrator:
                 selected_models=list(selected_models or []),
             ) 
             session_id = sess["session_id"]
+
+        # ---------------------------------------------------------------------
+        # Track C: 受控跨手册 ReAct（独立安全网关 + OpenAI API / SGLang 统一适配）
+        # 准入条件：总开关与轨道 C 开启 + 用户显式勾选 allow_cloud + 非带图 + 角色在白名单 + 网关已配置
+        # ---------------------------------------------------------------------
+        can_try_track_c = (
+            cloud_consent
+            and self.settings.enable_intent_router
+            and self.settings.enable_controlled_react
+            and image_base64 is None
+            and user.role.value.lower() in self.settings.cloud_allowed_role_set
+            and self.gateway_client is not None
+        )
+        if cloud_consent and not can_try_track_c:
+            if image_base64 is not None:
+                fallback_reason = "TRACK_C_IMAGE_EXCLUDED"
+            elif user.role.value.lower() not in self.settings.cloud_allowed_role_set:
+                fallback_reason = "TRACK_C_ROLE_DENIED"
+            elif not self.settings.enable_controlled_react:
+                fallback_reason = "TRACK_C_DISABLED"
+
+        if can_try_track_c and self.gateway_client is not None:
+            runner = ControlledReactRunner(self.settings, self.retriever, self.gateway_client)
+            progress_q: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+            async def _on_react_progress(ev: Dict[str, Any]) -> None:
+                await progress_q.put(ev)
+
+            async def _run_react() -> Any:
+                try:
+                    return await runner.run(
+                        user=user,
+                        trace_id=trace_id,
+                        user_query=query,
+                        narrow_doc_ids=narrow_doc_ids,
+                        selected_brands=selected_brands,
+                        selected_models=selected_models,
+                        on_progress=_on_react_progress,
+                    )
+                finally:
+                    await progress_q.put(None)
+
+            react_task = asyncio.create_task(_run_react())
+            while True:
+                ev = await progress_q.get()
+                if ev is None:
+                    break
+                yield format_sse("react_step", ev)
+            react_res = await react_task
+
+            react_steps = react_res.react_steps
+            react_tool_calls = react_res.react_tool_calls
+            gateway_decision = react_res.gateway_decision
+
+            if react_res.succeeded and react_res.answer and react_res.evidences:
+                final_route_track = "C"
+                tc_outcome = RetrievalOutcome(
+                    parents=react_res.evidences,
+                    top5_parents_for_eval=react_res.evidences,
+                    retrieval_meta=react_res.retrieval_meta,
+                    rerank_meta=react_res.rerank_meta,
+                    top1_score=react_res.top1_score,
+                    passed_threshold=True,
+                    distinct_block_models=[],
+                    max_sensitivity=SensitivityLevel.L1_PUBLIC,
+                    referenced_doc_family_ids=react_res.referenced_doc_family_ids,
+                    latency_ms=int((time.monotonic() - t_start) * 1000),
+                    doc_meta_map=react_res.doc_meta_map,
+                )
+                tc_pq = ProcessedQuery(
+                    raw_query=query,
+                    standalone_query=query,
+                    detected_models=list(selected_models or []),
+                    operation_tags=[],
+                    query_path="react_track_c",
+                    was_rewritten=False,
+                    detected_brands=list(selected_brands or []),
+                )
+                yield format_sse(
+                    "meta",
+                    {
+                        "trace_id": trace_id,
+                        "session_id": session_id,
+                        "detected_models": tc_pq.detected_models,
+                        "rewritten_query": None,
+                        "crag_retried": False,
+                        "query_path": "react_track_c",
+                        "top1_rerank_score": round(tc_outcome.top1_score, 4),
+                        "image_analysis": None,
+                    },
+                )
+                await self.pg.save_message(
+                    session_id=session_id,
+                    role="user",
+                    content=query,
+                    max_sensitivity=SensitivityLevel.L1_PUBLIC,
+                    referenced_doc_family_ids=tc_outcome.referenced_doc_family_ids,
+                    trace_id=trace_id,
+                    trace_created_at=trace_created_at,
+                )
+
+                pinned_warnings = self._collect_dual_source_safety_warnings(
+                    outcome=tc_outcome,
+                    operation_tags=tc_pq.operation_tags,
+                    target_models=tc_pq.detected_models,
+                )
+                if pinned_warnings["expanded"] or pinned_warnings["collapsed"]:
+                    yield format_sse("safety_warning", pinned_warnings)
+
+                citations, _ = format_citations_and_context(tc_outcome.parents)
+                yield format_sse("citations", {"citations": citations})
+
+                tc_report = self.verifier.verify(
+                    answer=react_res.answer,
+                    context_texts=[str(p.get("content") or "") for p in tc_outcome.parents],
+                    num_citations=len(citations),
+                    strict_mode=True,
+                    extra_allowed_texts=[query],
+                )
+                for w in tc_report.warnings:
+                    VERIFIER_WARNINGS_TOTAL.labels(kind=w.get("kind", "other")).inc()
+
+                final_tc_answer = react_res.answer
+                if tc_report.strict_should_downgrade:
+                    VERIFIER_WARNINGS_TOTAL.labels(kind="strict_downgrade").inc()
+                    fallback_reason = "TRACK_C_STRICT_BLOCKED"
+                    final_tc_answer = (
+                        "【安全合规拦截】外部跨手册综合回答中包含未在原版说明书证据中匹配的电气数值、故障码或无效引用，"
+                        "为防止误导，系统已拦截该段文本。请直接查看上方安全警示及下方原版手册引用切片。"
+                    )
+
+                yield format_sse("token", {"delta": final_tc_answer})
+                yield format_sse("verification", tc_report.to_dict())
+
+                total_ms = int((time.monotonic() - t_start) * 1000)
+                all_warnings = pinned_warnings["expanded"] + pinned_warnings["collapsed"]
+                msg_id = await self._persist_final(
+                    user=user,
+                    session_id=session_id,
+                    trace_id=trace_id,
+                    trace_created_at=trace_created_at,
+                    pq=tc_pq,
+                    query_path="react_track_c",
+                    outcome=tc_outcome,
+                    crag_retried=False,
+                    degraded=False,
+                    queued_ms=0,
+                    clarify=False,
+                    refused=False,
+                    answer=final_tc_answer,
+                    safety_warnings=all_warnings,
+                    citations=citations,
+                    verification_warnings=tc_report.warnings,
+                    ttft_ms=total_ms,
+                    total_ms=total_ms,
+                    prompt_tokens=react_res.prompt_tokens,
+                    completion_tokens=react_res.completion_tokens,
+                    route_track="C",
+                    router_confidence=router_confidence,
+                    cloud_consent=True,
+                    gateway_decision=gateway_decision,
+                    react_steps=react_steps,
+                    react_tool_calls=react_tool_calls,
+                    fallback_reason=fallback_reason,
+                )
+                CHAT_REQUESTS_TOTAL.labels(outcome="ok", path="react_track_c").inc()
+                yield format_sse(
+                    "done",
+                    {
+                        "trace_id": trace_id,
+                        "trace_created_at": trace_created_at.isoformat(),
+                        "message_id": msg_id,
+                        "session_id": session_id,
+                        "ttft_ms": total_ms,
+                        "total_ms": total_ms,
+                        "prompt_tokens": react_res.prompt_tokens,
+                        "completion_tokens": react_res.completion_tokens,
+                        "route_track": "C",
+                        "router_confidence": router_confidence,
+                        "cloud_consent": True,
+                        "gateway_decision": gateway_decision,
+                        "react_steps": react_steps,
+                        "react_tool_calls": react_tool_calls,
+                        "fallback_reason": fallback_reason,
+                        "provider_mode": react_res.provider_mode,
+                    },
+                )
+                return
+
+            # 轨道 C 未成功产出（超时/无证据/密级穿透/网关拒绝/上游异常）-> 静默降级回本地轨道 A！
+            fallback_reason = react_res.fallback_reason or "TRACK_C_FALLBACK_TO_A"
+            yield format_sse(
+                "react_step",
+                {
+                    "step": react_steps,
+                    "max_steps": self.settings.react_max_steps,
+                    "tool": "fallback",
+                    "status": "fallback",
+                    "message": "外部跨手册排查已安全降级，正在自动切换本地轨道 A 检索作答...",
+                    "reason": fallback_reason,
+                },
+            )
 
         # 加载并重新验证历史消息的访问权限（防绕过机制 #4！） #旧上下文中有权限更高的内容 如果直接喂给模型 越权 再一次验证权限
         _, allowed_family_ids, _ = await self.pg.get_allowed_doc_ids_and_families(user)
@@ -964,6 +1178,8 @@ class RagOrchestrator:
             router_confidence=router_confidence,
             cloud_consent=cloud_consent,
             gateway_decision=gateway_decision,
+            react_steps=react_steps,
+            react_tool_calls=react_tool_calls,
             fallback_reason=fallback_reason,
         ) # 把最终的答案和相关信息存入PG库中
 
@@ -985,6 +1201,8 @@ class RagOrchestrator:
                 "router_confidence": router_confidence,
                 "cloud_consent": cloud_consent,
                 "gateway_decision": gateway_decision,
+                "react_steps": react_steps,
+                "react_tool_calls": react_tool_calls,
                 "fallback_reason": fallback_reason,
             },
         ) # 最终输出完成事件给前端 包含消息ID和耗时等信息

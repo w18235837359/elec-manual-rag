@@ -689,6 +689,7 @@ async function inspectTrace(traceId) {
     </div>
     <div class="cite-card" style="font-size:12px;">
       <div><b>路由轨道：</b><code>${escapeHtml(t.route_track || "A")}</code>${t.router_confidence != null ? ` (置信度 ${escapeHtml(Number(t.router_confidence).toFixed(2))})` : ""}${t.fallback_reason ? ` · <b>回退/拦截：</b><code>${escapeHtml(t.fallback_reason)}</code>` : ""}</div>
+      ${t.cloud_consent || t.gateway_decision || t.react_steps ? `<div><b>云端授权：</b>${t.cloud_consent ? "是" : "否"}${t.gateway_decision ? ` · <b>网关决策：</b><code>${escapeHtml(t.gateway_decision)}</code>` : ""}${t.react_steps ? ` · <b>ReAct：</b>${escapeHtml(t.react_steps)} 轮 / ${escapeHtml(t.react_tool_calls || 0)} 次工具` : ""}</div>` : ""}
       <div><b>识别型号：</b>${escapeHtml((t.detected_models || []).join(", ") || "无")}</div>
       <div><b>CRAG 重试：</b>${t.crag_retried ? "是" : "否"} · <b>降级纯检索：</b>${t.degraded_retrieval_only ? "是" : "否"} · <b>排队：</b>${escapeHtml(t.queued_ms || 0)} ms</div>
       ${t.rewritten_query ? `<div style="margin-top:4px;"><b>改写问句：</b>${escapeHtml(t.rewritten_query)}</div>` : ""}
@@ -698,12 +699,13 @@ async function inspectTrace(traceId) {
   `;
 }
 
-async function sendChat(queryText) {
+async function sendChat(queryText, allowCloud = false) {
   const listEl = document.getElementById("message-list");
   if (listEl.querySelector(".welcome-hero")) listEl.innerHTML = "";
 
   const pendingImg = state.pendingChatImageBase64 || null;
   if (typeof window.clearPendingChatImage === "function") window.clearPendingChatImage();
+  const effectiveAllowCloud = Boolean(allowCloud && !pendingImg);
 
   const uMsg = document.createElement("div");
   uMsg.className = "msg user";
@@ -773,6 +775,7 @@ async function sendChat(queryText) {
       selected_models: Array.from(state.selectedModels),
       verification_mode: state.verifyMode,
       image_base64: pendingImg,
+      allow_cloud: effectiveAllowCloud,
     }),
   });
   if (!resp.ok) {
@@ -808,6 +811,11 @@ async function sendChat(queryText) {
       if (evName === "queued") {
         aMsg.querySelector(".slot-notice").innerHTML =
           `<div class="verify-banner warn">⏳ ${escapeHtml(data.message)}</div>`;
+      } else if (evName === "react_step") {
+        const cls = data.status === "fallback" ? "warn" : "ok";
+        const icon = data.status === "fallback" ? "↩️" : "🔎";
+        aMsg.querySelector(".slot-notice").innerHTML =
+          `<div class="verify-banner ${cls}">${icon} ${escapeHtml(data.message || "正在执行受控跨手册取证...")}</div>`;
       } else if (evName === "meta") {
         traceId = data.trace_id;
         state.currentSessionId = data.session_id;
@@ -1344,8 +1352,18 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
   const inp = document.getElementById("chat-input");
   const q = inp.value.trim();
   if (!q) return;
+  const cb = document.getElementById("cloud-consent-checkbox");
+  const wantCloud = Boolean(cb && cb.checked && !cb.disabled && !state.pendingChatImageBase64);
+  if (wantCloud && typeof window.openCloudPreviewModal === "function") {
+    window.openCloudPreviewModal(q, async (confirmed) => {
+      inp.value = "";
+      if (!confirmed && cb) cb.checked = false;
+      await sendChat(q, Boolean(confirmed));
+    });
+    return;
+  }
   inp.value = "";
-  await sendChat(q);
+  await sendChat(q, false);
 });
 
 document.getElementById("chat-input").addEventListener("keydown", (e) => {
@@ -2636,3 +2654,132 @@ document.addEventListener("click", async (e) => {
     if (typeof loadAuditLogs === "function") loadAuditLogs();
   }
 });
+
+// ==================== V2.4/V2.6 Cloud Track-C Consent & Pre-Send Preview Modal ====================
+(function initCloudTrackCControls() {
+  state.cloudStatus = { enabled: false, eligible_docs: [], eligible_doc_count: 0, provider_mode: "", model: "" };
+
+  async function refreshCloudStatus() {
+    if (!state.user) return;
+    const wrap = document.getElementById("cloud-consent-wrap");
+    const cb = document.getElementById("cloud-consent-checkbox");
+    const lbl = document.getElementById("cloud-consent-label");
+    if (!wrap || !cb) return;
+    try {
+      const resp = await apiFetch("/chat/cloud-status");
+      if (!resp.ok) {
+        wrap.classList.add("hidden");
+        return;
+      }
+      const data = await resp.json();
+      state.cloudStatus = data;
+      if (data.enabled) {
+        wrap.classList.remove("hidden");
+        const modeTxt = data.provider_mode === "self_hosted_sglang" ? "算力云 SGLang" : "云端 API";
+        if (lbl) {
+          lbl.textContent = `☁️ 跨手册排查·${modeTxt}（无历史·${data.eligible_doc_count || 0}本已授权）`;
+        }
+        syncCloudCheckboxImageGuard();
+      } else {
+        cb.checked = false;
+        wrap.classList.add("hidden");
+      }
+    } catch (_err) {
+      wrap.classList.add("hidden");
+    }
+  }
+
+  function syncCloudCheckboxImageGuard() {
+    const cb = document.getElementById("cloud-consent-checkbox");
+    const wrap = document.getElementById("cloud-consent-wrap");
+    if (!cb || !wrap) return;
+    const hasImg = Boolean(state.pendingChatImageBase64);
+    if (hasImg) {
+      cb.checked = false;
+      cb.disabled = true;
+      wrap.style.opacity = "0.55";
+      wrap.title = "带图请求仅走本地处理，禁止进入外部云端通道";
+    } else {
+      cb.disabled = false;
+      wrap.style.opacity = "1";
+      wrap.title = "开启后仅检索已授权外发的 L1 公开手册，不带历史对话";
+    }
+  }
+
+  // Keep image guard synced whenever user attaches/clears a chat photo
+  const origClear = window.clearPendingChatImage;
+  window.clearPendingChatImage = function patchedClearPendingChatImage() {
+    if (typeof origClear === "function") origClear();
+    syncCloudCheckboxImageGuard();
+  };
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "chat-img-input") {
+      setTimeout(syncCloudCheckboxImageGuard, 120);
+    }
+  });
+  document.addEventListener("paste", () => {
+    setTimeout(syncCloudCheckboxImageGuard, 120);
+  });
+
+  // Pre-send preview & explicit confirmation modal
+  let pendingCallback = null;
+  window.openCloudPreviewModal = async function openCloudPreviewModal(queryText, onDone) {
+    await refreshCloudStatus();
+    const overlay = document.getElementById("cloud-preview-overlay");
+    const qEl = document.getElementById("cloud-preview-query");
+    const cntEl = document.getElementById("cloud-preview-doc-count");
+    const listEl = document.getElementById("cloud-preview-doc-list");
+    const badgeEl = document.getElementById("cloud-preview-mode-badge");
+    if (!overlay || !qEl || !listEl) {
+      if (typeof onDone === "function") await onDone(true);
+      return;
+    }
+    const st = state.cloudStatus || {};
+    qEl.textContent = queryText;
+    if (cntEl) cntEl.textContent = String(st.eligible_doc_count || 0);
+    if (badgeEl) {
+      badgeEl.textContent =
+        st.provider_mode === "self_hosted_sglang"
+          ? `自建 SGLang · ${st.model || ""}`
+          : `外部 API · ${st.model || ""}`;
+    }
+    const docs = st.eligible_docs || [];
+    listEl.innerHTML = docs.length
+      ? docs
+          .map(
+            (d) =>
+              `<div style="padding:2px 0;">• <b>${escapeHtml(d.file_name)}</b>（${escapeHtml(d.brand)} · <code>${escapeHtml(d.doc_id)}</code>）</div>`
+          )
+          .join("")
+      : `<div style="color:var(--warn);">当前暂无已开启外发授权（allow_cloud_egress=true）的 L1 手册，发送后将自动降级回本地轨道 A。</div>`;
+    pendingCallback = onDone;
+    overlay.classList.remove("hidden");
+  };
+
+  const cancelBtn = document.getElementById("cloud-preview-cancel");
+  const confirmBtn = document.getElementById("cloud-preview-confirm");
+  const overlay = document.getElementById("cloud-preview-overlay");
+  if (cancelBtn && overlay) {
+    cancelBtn.addEventListener("click", async () => {
+      overlay.classList.add("hidden");
+      const cbFn = pendingCallback;
+      pendingCallback = null;
+      if (typeof cbFn === "function") await cbFn(false);
+    });
+  }
+  if (confirmBtn && overlay) {
+    confirmBtn.addEventListener("click", async () => {
+      overlay.classList.add("hidden");
+      const cbFn = pendingCallback;
+      pendingCallback = null;
+      if (typeof cbFn === "function") await cbFn(true);
+    });
+  }
+
+  // Trigger initial refresh once workspace user state is loaded
+  window.refreshCloudTrackStatus = refreshCloudStatus;
+  setTimeout(refreshCloudStatus, 900);
+  document.addEventListener("click", (e) => {
+    if (e.target && e.target.id === "new-session-btn") refreshCloudStatus();
+  });
+})();

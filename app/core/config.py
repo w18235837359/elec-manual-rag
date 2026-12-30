@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     hf_hub_offline: int = Field(default=1)
     transformers_offline: int = Field(default=1)
     outbound_allowed_hosts: str = Field(
-        default="qdrant,postgres,model-service,preview-renderer,sglang,localhost,127.0.0.1,host.docker.internal"
+        default="qdrant,postgres,model-service,preview-renderer,cloud-llm-gateway,sglang,localhost,127.0.0.1,host.docker.internal"
     )
     allow_host_docker_internal: bool = Field(default=True)
 
@@ -254,9 +254,16 @@ class Settings(BaseSettings):
     track_b_min_ocr_chars: int = Field(default=15, ge=1)
     track_b_min_ocr_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
     cloud_gateway_url: str = Field(default="")
+    cloud_gateway_shared_secret: str = Field(default="DEV_ONLY_REPLACE_GATEWAY_SHARED_SECRET")
     cloud_allowed_roles: str = Field(
         default="field_engineer,rd_engineer,doc_admin,super_admin"
     )
+    react_max_steps: int = Field(default=3, ge=1, le=5)
+    react_max_parallel_calls: int = Field(default=2, ge=1, le=3)
+    react_max_tool_calls: int = Field(default=5, ge=1, le=10)
+    react_tool_timeout_sec: float = Field(default=8.0, ge=2.0, le=30.0)
+    react_evidence_timeout_sec: float = Field(default=18.0, ge=5.0, le=60.0)
+    react_gateway_timeout_sec: float = Field(default=22.0, ge=5.0, le=60.0)
 
     @model_validator(mode="after")
     def validate_security_and_budgets(self) -> "Settings":

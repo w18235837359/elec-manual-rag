@@ -12,6 +12,8 @@ networks:
   backend_net:
     driver: bridge
     internal: true  #内核级别所有纯后台容器都没有公共互联网路由
+  cloud_egress_net:
+    driver: bridge  # 仅挂载 cloud-llm-gateway 单一容器，不改变 rag-app 零公网语义
 
 volumes:
   pg_data:
@@ -101,6 +103,7 @@ services:
       --model-path ${SGLANG_MODEL_PATH:-Qwen/Qwen3-4B-AWQ}
       --host 0.0.0.0
       --port 30000
+      --tool-call-parser ${SGLANG_TOOL_CALL_PARSER:-qwen25}
       --mem-fraction-static ${SGLANG_MEM_FRACTION:-0.70}
       --context-length ${LLM_CONTEXT_LENGTH:-4096}
       --max-running-requests ${MAX_CONCURRENT_LLM_REQUESTS:-6}
@@ -217,6 +220,45 @@ services:
       - no-new-privileges:true
     networks:
       - backend_net
+
+  # Isolated Cloud / Self-Hosted SGLang LLM Gateway (Track C; start via `docker compose --profile cloud-gateway up -d`)
+  # Connects ONLY to backend_net (PG gateway_ro + internal sglang) and cloud_egress_net (controlled API egress).
+  cloud-llm-gateway:
+    profiles: ["cloud-gateway"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "cloud_gateway.main:app", "--host", "0.0.0.0", "--port", "8400", "--workers", "1"]
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-elec_rag}
+      GATEWAY_PG_USER: ${GATEWAY_PG_USER:-gateway_ro}
+      GATEWAY_PG_PASSWORD: ${GATEWAY_PG_PASSWORD:-CHANGE_ME_STRONG_GATEWAY_RO_PASSWORD}
+    networks:
+      - backend_net
+      - cloud_egress_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8400/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   # Read-only bridge exposing ONLY internal 9090/metrics to company Prometheus subnet (with Bearer auth)
   metrics-proxy:

@@ -37,6 +37,7 @@ COPY app ./app
 COPY eval ./eval
 COPY scripts ./scripts
 COPY preview_renderer ./preview_renderer
+COPY cloud_gateway ./cloud_gateway
 # 把本项目注册成可import的包 建好上传目录和缓存目录 交给普通用户
 RUN pip install --no-deps --no-build-isolation . && \
     mkdir -p /data/uploads /tmp/app && \

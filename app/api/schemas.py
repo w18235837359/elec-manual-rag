@@ -115,6 +115,21 @@ class ChatStreamRequest(BaseModel):
     narrow_doc_ids: List[str] = Field(default_factory=list) # 查询几本手册
     verification_mode: Optional[Literal["standard", "strict"]] = None # 标准格式 严格模式
     image_base64: Optional[str] = Field(default=None, max_length=6_000_000) # 传图的上限为4mb 因为Base64 编码后体积会变大 4/3 倍 5.33MB字符串 加上余量 差不多6000000
+    allow_cloud: bool = Field(default=False) # V2.6 轨道 C 显式勾选授权（默认关闭，带图禁用）
+
+
+class UpdateDocCloudEgressRequest(BaseModel):
+    allow_cloud_egress: bool
+    reason: str = Field(..., min_length=2, max_length=300)
+
+
+class CloudBlockedTermUpsertRequest(BaseModel):
+    term_id: Optional[str] = Field(default=None, max_length=64)
+    pattern: str = Field(..., min_length=1, max_length=200)
+    is_regex: bool = Field(default=False)
+    category: str = Field(default="internal_keyword", max_length=64)
+    description: str = Field(default="", max_length=200)
+    is_active: bool = Field(default=True)
 
 
 class FeedbackCreateRequest(BaseModel):

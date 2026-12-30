@@ -14,6 +14,7 @@ from app.api.schemas import (
     BatchImportRequest,
     CreateFamilyRequest,
     EmergencyPurgeRequest,
+    UpdateDocCloudEgressRequest,
     UpdateFamilySensitivityRequest,
 )
 from app.core.auth import (
@@ -551,3 +552,32 @@ async def get_ingestion_job(
     if not job:
         raise AuthError("入库任务不存在。", 404, "NOT_FOUND")
     return dict(job)
+
+
+@router.patch("/documents/{doc_id}/cloud-egress")
+async def update_document_cloud_egress(
+    doc_id: str,
+    body: UpdateDocCloudEgressRequest,
+    request: Request,
+    actor: UserContext = Depends(require_roles(UserRole.SEC_ADMIN, UserRole.SUPER_ADMIN)),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    """仅 sec_admin / super_admin 可切换单本 L1_PUBLIC 文档的外发授权标记（三员分立安全策略变更）。"""
+    try:
+        res = await pg.set_document_cloud_egress(doc_id=doc_id, allow=body.allow_cloud_egress)
+    except KeyError as exc:
+        raise AuthError("目标文档不存在。", 404, "DOC_NOT_FOUND") from exc
+    except ValueError as exc:
+        raise AuthError(str(exc), 400, "NON_L1_CLOUD_EGRESS_FORBIDDEN") from exc
+
+    await pg.append_audit_log(
+        actor_user_id=actor.user_id,
+        actor_role=actor.role.value,
+        action="DOC_CLOUD_EGRESS_UPDATED",
+        target_type="document",
+        target_id=doc_id,
+        before_state={"allow_cloud_egress": res["before_allow_cloud_egress"]},
+        after_state={"allow_cloud_egress": res["allow_cloud_egress"], "reason": body.reason},
+        client_ip=get_client_ip(request),
+    )
+    return res

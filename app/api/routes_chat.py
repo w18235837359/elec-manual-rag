@@ -80,6 +80,49 @@ async def get_session_messages(# 拉取历史消息
     return {"session_id": session_id, "items": ui_msgs}
 
 
+@router.get("/chat/cloud-status")
+async def get_cloud_track_status(
+    request: Request,
+    user: UserContext = Depends(get_current_user),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    """返回当前用户的轨道 C 可用性、后端模式（external_api / self_hosted_sglang）与已授权外发 L1 手册清单（供前端发前预览）。"""
+    assert_can_query_business_rag(user)
+    settings = request.app.state.settings
+    role_allowed = user.role.value.lower() in settings.cloud_allowed_role_set
+    enabled = bool(
+        settings.enable_intent_router
+        and settings.enable_controlled_react
+        and (settings.cloud_gateway_url or "").strip()
+    )
+    gw_client = getattr(request.app.state, "gateway_client", None)
+    gw_health = await gw_client.health() if (enabled and role_allowed and gw_client is not None) else {"reachable": False}
+
+    eligible_docs = []
+    if enabled and role_allowed:
+        _, _, meta_map = await pg.get_allowed_doc_ids_and_families(user=user, cloud_egress_only=True)
+        for did, meta in meta_map.items():
+            eligible_docs.append(
+                {
+                    "doc_id": did,
+                    "file_name": meta.get("file_name", ""),
+                    "brand": meta.get("brand", ""),
+                    "doc_version": meta.get("doc_version", ""),
+                }
+            )
+
+    return {
+        "enabled": enabled and role_allowed,
+        "feature_enabled": enabled,
+        "role_allowed": role_allowed,
+        "gateway_reachable": bool(gw_health.get("reachable")),
+        "provider_mode": gw_health.get("provider_mode", ""),
+        "model": gw_health.get("model", ""),
+        "eligible_doc_count": len(eligible_docs),
+        "eligible_docs": eligible_docs[:30],
+    }
+
+
 @router.post("/chat/stream")
 async def chat_stream( # 核心问答端口 SSE流式回答
     body: ChatStreamRequest,
@@ -98,6 +141,7 @@ async def chat_stream( # 核心问答端口 SSE流式回答
         narrow_doc_ids=body.narrow_doc_ids or None,
         verification_mode=body.verification_mode,
         image_base64=body.image_base64,
+        allow_cloud=body.allow_cloud,
     ) # 异步生成器
     return StreamingResponse(
         generator,

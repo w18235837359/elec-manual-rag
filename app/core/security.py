@@ -35,6 +35,7 @@ class OutboundGuard:
         hosts = set(settings.allowed_outbound_host_set)
         hosts.add("preview-renderer")
         hosts.add("ocr-service")
+        hosts.add("cloud-llm-gateway")
         return cls(allowed_hosts=hosts)
 
     def validate_url(self, url: str) -> str:

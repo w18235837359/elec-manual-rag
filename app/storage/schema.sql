@@ -3,6 +3,8 @@
 -- Executed by schema_owner; runtime app connects via non-owner role `app_rw`.
 -- =============================================================================
 
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
 -- 0. Enterprise Department Registry (Single Source of Truth — eliminates department typos!)
 CREATE TABLE IF NOT EXISTS departments (
     dept_code   TEXT PRIMARY KEY CHECK (dept_code ~ '^[a-z][a-z0-9_]{1,31}$'),
@@ -106,6 +108,7 @@ CREATE TABLE IF NOT EXISTS documents (
     device_models          TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     doc_version            TEXT NOT NULL,
     is_active              BOOLEAN NOT NULL DEFAULT FALSE,
+    allow_cloud_egress     BOOLEAN NOT NULL DEFAULT FALSE,
     supersedes_doc_id      TEXT REFERENCES documents(doc_id),
     global_safety_warnings JSONB NOT NULL DEFAULT '[]'::JSONB,
     status                 TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
@@ -183,6 +186,7 @@ CREATE TABLE IF NOT EXISTS parent_chunks (
     safety_warning_text TEXT,
     token_count         INTEGER NOT NULL CHECK (token_count >= 0 AND token_count <= 1200),
     content             TEXT NOT NULL,
+    content_hash        TEXT NOT NULL DEFAULT '',
     metadata            JSONB NOT NULL DEFAULT '{}'::JSONB
 );
 
@@ -348,3 +352,61 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     created_by        TEXT REFERENCES users(user_id),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 18. Cloud Gateway Least-Privilege Views, Blocked Terms & Plaintext-Free Audit (V2.4)
+CREATE OR REPLACE VIEW v_doc_cloud_policy AS
+SELECT d.doc_id,
+       d.doc_family_id,
+       df.sensitivity,
+       d.allow_cloud_egress,
+       d.is_active,
+       d.status
+  FROM documents d
+  JOIN document_families df ON df.doc_family_id = d.doc_family_id;
+
+CREATE OR REPLACE VIEW v_parent_cloud_hashes AS
+SELECT p.parent_id,
+       p.doc_id,
+       p.content_hash
+  FROM parent_chunks p
+  JOIN documents d ON d.doc_id = p.doc_id
+  JOIN document_families df ON df.doc_family_id = d.doc_family_id
+ WHERE df.sensitivity = 'L1_PUBLIC'
+   AND d.allow_cloud_egress = TRUE
+   AND d.is_active = TRUE
+   AND d.status = 'ready';
+
+CREATE TABLE IF NOT EXISTS cloud_blocked_terms (
+    term_id     TEXT PRIMARY KEY,
+    pattern     TEXT NOT NULL,
+    is_regex    BOOLEAN NOT NULL DEFAULT FALSE,
+    category    TEXT NOT NULL DEFAULT 'internal_keyword',
+    description TEXT NOT NULL DEFAULT '',
+    is_active   BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_by  TEXT REFERENCES users(user_id),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cloud_blocked_terms_active ON cloud_blocked_terms(is_active);
+
+CREATE TABLE IF NOT EXISTS cloud_egress_audit (
+    audit_id         TEXT PRIMARY KEY,
+    trace_id         TEXT NOT NULL,
+    user_id          TEXT NOT NULL,
+    provider_mode    TEXT NOT NULL,
+    model            TEXT NOT NULL,
+    prompt_hash      TEXT NOT NULL,
+    prompt_len       INTEGER NOT NULL,
+    doc_ids          TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    parent_ids       TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    cloud_consent    BOOLEAN NOT NULL,
+    gateway_decision TEXT NOT NULL,
+    deny_detail      TEXT NOT NULL DEFAULT '',
+    upstream_status  INTEGER NOT NULL DEFAULT 0,
+    latency_ms       INTEGER NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cloud_audit_trace ON cloud_egress_audit(trace_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_audit_user_day ON cloud_egress_audit(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_audit_created ON cloud_egress_audit(created_at DESC);

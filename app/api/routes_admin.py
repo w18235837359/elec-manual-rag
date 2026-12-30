@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.api.deps import get_client_ip, get_current_user, get_pg_dep, get_settings_dep, require_roles
-from app.api.schemas import ModelDictUpsertRequest, ReindexRequest
+from app.api.schemas import CloudBlockedTermUpsertRequest, ModelDictUpsertRequest, ReindexRequest
 from app.core.auth import AuthError, UserContext
 from app.core.config import ENCRYPTED_SENSITIVITIES, SensitivityLevel, Settings, UserRole
 from app.storage.postgres import PostgresRepository
@@ -359,3 +359,99 @@ async def trigger_blue_green_reindex(
         "new_physical_collection": body.new_physical_collection,
         "queued_docs": queued,
     }
+
+
+# --- V2.4 Cloud Gateway Internal Blocked Terms (sec_admin) & Plaintext-Free Audit (auditor/sec_admin) ---
+@router.get("/admin/cloud-blocked-terms")
+async def list_cloud_blocked_terms(
+    _: UserContext = Depends(require_roles(UserRole.SEC_ADMIN, UserRole.AUDITOR, UserRole.SUPER_ADMIN)),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    items = await pg.list_cloud_blocked_terms(active_only=False)
+    return {"items": items}
+
+
+@router.post("/admin/cloud-blocked-terms", status_code=201)
+async def upsert_cloud_blocked_term(
+    body: CloudBlockedTermUpsertRequest,
+    request: Request,
+    actor: UserContext = Depends(require_roles(UserRole.SEC_ADMIN, UserRole.SUPER_ADMIN)),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    import re as _re
+
+    if body.is_regex:
+        try:
+            _re.compile(body.pattern)
+        except _re.error as exc:
+            raise AuthError(f"正则表达式语法无效：{exc}", 400, "INVALID_REGEX") from exc
+
+    tid = (body.term_id or "").strip() or f"term_{uuid.uuid4().hex[:10]}"
+    row = await pg.upsert_cloud_blocked_term(
+        term_id=tid,
+        pattern=body.pattern.strip(),
+        is_regex=body.is_regex,
+        category=body.category.strip() or "internal_keyword",
+        description=body.description.strip(),
+        is_active=body.is_active,
+        updated_by=actor.user_id,
+    )
+    await pg.append_audit_log(
+        actor_user_id=actor.user_id,
+        actor_role=actor.role.value,
+        action="CLOUD_BLOCKED_TERM_UPSERTED",
+        target_type="cloud_blocked_terms",
+        target_id=tid,
+        after_state={"category": row["category"], "is_regex": row["is_regex"], "is_active": row["is_active"]},
+        client_ip=get_client_ip(request),
+    )
+    return row
+
+
+@router.delete("/admin/cloud-blocked-terms/{term_id}")
+async def delete_cloud_blocked_term(
+    term_id: str,
+    request: Request,
+    actor: UserContext = Depends(require_roles(UserRole.SEC_ADMIN, UserRole.SUPER_ADMIN)),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    deleted = await pg.delete_cloud_blocked_term(term_id)
+    if not deleted:
+        raise AuthError("目标敏感词条不存在。", 404, "NOT_FOUND")
+    await pg.append_audit_log(
+        actor_user_id=actor.user_id,
+        actor_role=actor.role.value,
+        action="CLOUD_BLOCKED_TERM_DELETED",
+        target_type="cloud_blocked_terms",
+        target_id=term_id,
+        client_ip=get_client_ip(request),
+    )
+    return {"status": "deleted", "term_id": term_id}
+
+
+@router.get("/admin/cloud-egress-audit")
+async def list_cloud_egress_audit(
+    request: Request,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(30, ge=1, le=200),
+    decision: Optional[str] = Query(default=None),
+    trace_id: Optional[str] = Query(default=None),
+    actor: UserContext = Depends(require_roles(UserRole.AUDITOR, UserRole.SEC_ADMIN, UserRole.SUPER_ADMIN)),
+    pg: PostgresRepository = Depends(get_pg_dep),
+):
+    """无明文云端外发审计日志查询（符合三员分立，仅含 prompt_hash / 决策 / doc_ids）。"""
+    items = await pg.list_cloud_egress_audit(
+        page=page,
+        page_size=page_size,
+        decision=decision,
+        trace_id=trace_id,
+    )
+    await pg.append_audit_log(
+        actor_user_id=actor.user_id,
+        actor_role=actor.role.value,
+        action="VIEWED_CLOUD_EGRESS_AUDIT",
+        target_type="cloud_egress_audit",
+        target_id=f"page:{page}",
+        client_ip=get_client_ip(request),
+    )
+    return {"page": page, "page_size": page_size, "items": items}

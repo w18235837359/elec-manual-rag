@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -135,6 +136,20 @@ class PostgresRepository:
                             IF to_regclass('public.preview_watermarks') IS NOT NULL THEN
                                 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE preview_watermarks FROM app_rw;
                                 GRANT SELECT, INSERT ON TABLE preview_watermarks TO app_rw;
+                            END IF;
+                            IF to_regclass('public.cloud_egress_audit') IS NOT NULL THEN
+                                REVOKE UPDATE, DELETE, TRUNCATE ON TABLE cloud_egress_audit FROM app_rw;
+                                GRANT SELECT, INSERT ON TABLE cloud_egress_audit TO app_rw;
+                            END IF;
+                        END IF;
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gateway_ro') THEN
+                            GRANT USAGE ON SCHEMA public TO gateway_ro;
+                            IF to_regclass('public.v_doc_cloud_policy') IS NOT NULL THEN
+                                GRANT SELECT ON v_doc_cloud_policy, v_parent_cloud_hashes, cloud_blocked_terms TO gateway_ro;
+                            END IF;
+                            IF to_regclass('public.cloud_egress_audit') IS NOT NULL THEN
+                                GRANT SELECT, INSERT ON TABLE cloud_egress_audit TO gateway_ro;
+                                REVOKE UPDATE, DELETE, TRUNCATE ON TABLE cloud_egress_audit FROM gateway_ro;
                             END IF;
                         END IF;
                     END
@@ -379,10 +394,13 @@ class PostgresRepository:
         user: UserContext,
         narrow_doc_ids: Optional[Sequence[str]] = None,
         narrow_brands: Optional[Sequence[str]] = None,
+        cloud_egress_only: bool = False,
     ) -> Tuple[List[str], Set[str], Dict[str, Dict[str, Any]]]:
         """直接从 PG 计算用户可见的 READY+ACTIVE doc_ids（未缓存！）。
 
         PostgreSQL 是敏感性、部门、授权和版本激活的唯一可信来源。Qdrant 从不存储可变的安全状态。
+        当 `cloud_egress_only=True` 时，在 SQL 层前置叠加 `f.sensitivity = 'L1_PUBLIC' AND d.allow_cloud_egress = TRUE`，
+        确保轨道 C 的检索范围严格收敛于允许外发的公开文档。
         """
         if user.role == UserRole.AUDITOR:
             return [], set(), {}
@@ -394,13 +412,19 @@ class PostgresRepository:
             else [user.department]
         )
 
+        cloud_filter_sql = (
+            " AND f.sensitivity = 'L1_PUBLIC' AND d.allow_cloud_egress = TRUE"
+            if cloud_egress_only
+            else ""
+        )
+
         assert self.pool is not None
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """
+                    f"""
                     SELECT d.doc_id, d.doc_family_id, d.file_name, d.brand, d.doc_version,
-                           d.device_models, d.global_safety_warnings, f.sensitivity
+                           d.device_models, d.global_safety_warnings, d.allow_cloud_egress, f.sensitivity
                     FROM documents d
                     JOIN document_families f ON f.doc_family_id = d.doc_family_id
                     LEFT JOIN user_document_grants g
@@ -409,6 +433,7 @@ class PostgresRepository:
                      AND (g.expires_at IS NULL OR g.expires_at > NOW())
                     WHERE d.is_active = TRUE
                       AND d.status = 'ready'
+                      {cloud_filter_sql}
                       AND (
                           g.grant_id IS NOT NULL
                           OR (
@@ -979,13 +1004,15 @@ class PostgresRepository:
                 # Clear prior partial chunks for idempotency on retries
                 await cur.execute("DELETE FROM parent_chunks WHERE doc_id = %s", (doc_id,))
                 for p in parents:
+                    p_content = str(p["content"])
+                    p_content_hash = p.get("content_hash") or hashlib.sha256(p_content.encode("utf-8")).hexdigest()
                     await cur.execute(
                         """
                         INSERT INTO parent_chunks (
                             parent_id, doc_id, chunk_index, section_path, applicable_models,
                             page_start, page_end, chunk_type, has_safety_warning,
-                            safety_severity, safety_warning_text, token_count, content, metadata
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            safety_severity, safety_warning_text, token_count, content, content_hash, metadata
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             p["parent_id"],
@@ -1000,7 +1027,8 @@ class PostgresRepository:
                             p.get("safety_severity"),
                             p.get("safety_warning_text"),
                             min(int(p["token_count"]), 1200),
-                            p["content"],
+                            p_content,
+                            p_content_hash,
                             Jsonb(p.get("metadata", {})),
                         ),
                     )
@@ -1766,3 +1794,141 @@ class PostgresRepository:
                 updated = cur.rowcount or 0
             await conn.commit()
         return updated
+
+    # -------------------------------------------------------------------------
+    # V2.4 Cloud Gateway Policy, Blocked Terms & Plaintext-Free Audit Helpers
+    # -------------------------------------------------------------------------
+    async def set_document_cloud_egress(self, doc_id: str, allow: bool) -> Dict[str, Any]:
+        """Toggle `allow_cloud_egress` for a single L1_PUBLIC document (non-L1 rejected)."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT d.doc_id, d.file_name, d.brand, d.allow_cloud_egress, f.sensitivity
+                    FROM documents d
+                    JOIN document_families f ON f.doc_family_id = d.doc_family_id
+                    WHERE d.doc_id = %s
+                    """,
+                    (doc_id,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    raise KeyError(f"Document not found: {doc_id}")
+                if allow and row["sensitivity"] != SensitivityLevel.L1_PUBLIC.value:
+                    raise ValueError(
+                        f"仅 L1_PUBLIC 公开文档允许开启云端外发，当前文档密级为 {row['sensitivity']}。"
+                    )
+                await cur.execute(
+                    """
+                    UPDATE documents
+                       SET allow_cloud_egress = %s, updated_at = NOW()
+                     WHERE doc_id = %s
+                    """,
+                    (allow, doc_id),
+                )
+            await conn.commit()
+        return {
+            "doc_id": row["doc_id"],
+            "file_name": row["file_name"],
+            "brand": row["brand"],
+            "sensitivity": row["sensitivity"],
+            "before_allow_cloud_egress": bool(row["allow_cloud_egress"]),
+            "allow_cloud_egress": bool(allow),
+        }
+
+    async def list_cloud_blocked_terms(self, active_only: bool = False) -> List[Dict[str, Any]]:
+        assert self.pool is not None
+        where_sql = "WHERE is_active = TRUE" if active_only else ""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    SELECT term_id, pattern, is_regex, category, description, is_active, updated_by, updated_at
+                    FROM cloud_blocked_terms
+                    {where_sql}
+                    ORDER BY updated_at DESC, term_id ASC
+                    """
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def upsert_cloud_blocked_term(
+        self,
+        *,
+        term_id: str,
+        pattern: str,
+        is_regex: bool,
+        category: str,
+        description: str,
+        is_active: bool,
+        updated_by: str,
+    ) -> Dict[str, Any]:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO cloud_blocked_terms (
+                        term_id, pattern, is_regex, category, description, is_active, updated_by, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (term_id) DO UPDATE SET
+                        pattern = EXCLUDED.pattern,
+                        is_regex = EXCLUDED.is_regex,
+                        category = EXCLUDED.category,
+                        description = EXCLUDED.description,
+                        is_active = EXCLUDED.is_active,
+                        updated_by = EXCLUDED.updated_by,
+                        updated_at = NOW()
+                    RETURNING term_id, pattern, is_regex, category, description, is_active, updated_by, updated_at
+                    """,
+                    (term_id, pattern, is_regex, category, description, is_active, updated_by),
+                )
+                row = dict(await cur.fetchone())  # type: ignore[arg-type]
+            await conn.commit()
+        return row
+
+    async def delete_cloud_blocked_term(self, term_id: str) -> bool:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM cloud_blocked_terms WHERE term_id = %s", (term_id,))
+                deleted = (cur.rowcount or 0) > 0
+            await conn.commit()
+        return deleted
+
+    async def list_cloud_egress_audit(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 30,
+        decision: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        assert self.pool is not None
+        clauses: List[str] = []
+        params: List[Any] = []
+        if decision:
+            clauses.append("gateway_decision = %s")
+            params.append(decision)
+        if trace_id:
+            clauses.append("trace_id = %s")
+            params.append(trace_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        offset = (page - 1) * page_size
+        params.extend([page_size, offset])
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    SELECT audit_id, trace_id, user_id, provider_mode, model,
+                           prompt_hash, prompt_len, doc_ids, parent_ids,
+                           cloud_consent, gateway_decision, deny_detail,
+                           upstream_status, latency_ms, created_at
+                    FROM cloud_egress_audit
+                    {where_sql}
+                    ORDER BY created_at DESC
+                    LIMIT %s OFFSET %s
+                    """,
+                    tuple(params),
+                )
+                return [dict(r) for r in await cur.fetchall()]

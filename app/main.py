@@ -17,6 +17,7 @@ from app.core.metrics import SECURITY_BLOCKS_TOTAL, configure_logging
 from app.core.security import FieldCipher, OutboundGuard, OutboundSecurityError
 from app.generation.llm_client import LocalLLMClient
 from app.generation.orchestrator import RagOrchestrator
+from app.generation.react_orchestrator import CloudGatewayClient
 from app.preview.service import PreviewBaseImageLRU, PreviewRendererClient, PreviewTokenManager
 from app.retrieval.hybrid_retriever import HybridRetriever
 from app.retrieval.model_client import ModelServiceClient
@@ -57,7 +58,10 @@ async def lifespan(app: FastAPI):
     await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias)
 
     retriever = HybridRetriever(settings, pg, qdrant, model_client)
-    orchestrator = RagOrchestrator(settings, pg, retriever, llm, cipher)
+    gateway_client = (
+        CloudGatewayClient(settings, guard) if (settings.cloud_gateway_url or "").strip() else None
+    )
+    orchestrator = RagOrchestrator(settings, pg, retriever, llm, cipher, gateway_client=gateway_client)
 
     app.state.settings = settings
     app.state.guard = guard
@@ -68,6 +72,7 @@ async def lifespan(app: FastAPI):
     app.state.qdrant = qdrant
     app.state.model_client = model_client
     app.state.llm = llm
+    app.state.gateway_client = gateway_client
     app.state.retriever = retriever
     app.state.orchestrator = orchestrator
     app.state.preview_token_mgr = PreviewTokenManager.from_settings(settings)
@@ -83,6 +88,8 @@ async def lifespan(app: FastAPI):
     yield
 
     await preview_client.close()
+    if gateway_client is not None:
+        await gateway_client.close()
     await llm.close()
     await model_client.close()
     await qdrant.close()

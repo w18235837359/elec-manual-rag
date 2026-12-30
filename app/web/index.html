@@ -177,6 +177,31 @@
     </div>
   </div>
 
+  <!-- Cloud Track-C Pre-Send Preview & Consent Confirmation Modal (PRD v2.6 / TDD v2.1) -->
+  <div id="cloud-preview-overlay" class="overlay hidden">
+    <div class="modal-card" style="width:560px;">
+      <div class="safety-banner warning" style="margin-bottom:12px;">
+        <div class="safety-banner-head"><span>☁️ 跨手册外部/算力排查 · 发前预览确认</span><span id="cloud-preview-mode-badge">外部增强</span></div>
+        <div style="line-height:1.6;">
+          本轮将开启<strong>无历史单轮跨手册 ReAct 排查</strong>（不会携带您之前的聊天记录，仅允许检索已显式授权外发的 L1 公开手册）。<br/>
+          <strong>安全责任提示：</strong>请确认下方提问文本中<strong>不包含</strong>内部项目号、客户名称、产线号、个人手机号或涉密参数。
+        </div>
+      </div>
+      <div class="field-label">
+        <span>1. 本轮将发送的单句提问预览</span>
+        <div id="cloud-preview-query" style="padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border-strong);font-size:13px;white-space:pre-wrap;max-height:120px;overflow:auto;"></div>
+      </div>
+      <div class="field-label">
+        <span>2. 当前权限内已授权外发的 L1 公开手册清单（<span id="cloud-preview-doc-count">0</span> 本）</span>
+        <div id="cloud-preview-doc-list" style="padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border-strong);font-size:12px;max-height:130px;overflow:auto;color:var(--text-secondary);"></div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+        <button type="button" id="cloud-preview-cancel" class="btn-ghost">取消（改为本地回答）</button>
+        <button type="button" id="cloud-preview-confirm" class="btn-primary">确认不含内部信息，发送排查</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Main Workspace Shell -->
   <div id="app-shell" class="shell hidden">
     <header class="topbar">
@@ -251,9 +276,15 @@
               <textarea id="chat-input" rows="1" placeholder="输入型号、故障码（如 E.OC1）、端子接线，或点击左侧「📷 传图」/ Ctrl+V 贴图..."></textarea>
               <button type="submit" id="send-btn" class="btn-primary">发送 ↵</button>
             </form>
-            <div class="composer-hint">
+            <div class="composer-hint" style="flex-wrap:wrap;gap:8px;">
               <span>Enter 发送 · Shift+Enter 换行 · 所有电气操作请以置顶安全警示与原版手册页码为准</span>
-              <span id="active-models-hint">范围：自动识别型号</span>
+              <span style="display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <label id="cloud-consent-wrap" class="checkbox-inline hidden" title="开启后仅检索已授权外发的 L1 公开手册，不带历史对话，带图时自动禁用" style="font-size:12px;cursor:pointer;">
+                  <input type="checkbox" id="cloud-consent-checkbox" />
+                  <span id="cloud-consent-label">☁️ 允许跨手册云端/算力排查（无历史）</span>
+                </label>
+                <span id="active-models-hint">范围：自动识别型号</span>
+              </span>
             </div>
           </div>
         </section>
