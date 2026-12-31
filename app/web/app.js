@@ -2727,9 +2727,18 @@ document.addEventListener("click", async (e) => {
       state.cloudStatus = data;
       if (data.enabled) {
         wrap.classList.remove("hidden");
-        const modeTxt = data.provider_mode === "self_hosted_sglang" ? "算力云 SGLang" : "云端 API";
+        const modelLabel = (data.model || "").trim();
+        const cnt = data.eligible_doc_count || 0;
+        let detail = "";
+        if (!data.gateway_reachable) {
+          detail = `网关离线·自动回退本地`;
+        } else if (data.provider_mode === "self_hosted_sglang") {
+          detail = `私有算力${modelLabel ? "·" + modelLabel : ""}·无历史·${cnt}本已授权`;
+        } else {
+          detail = `外部API${modelLabel ? "·" + modelLabel : ""}·仅低密·无历史·${cnt}本已授权`;
+        }
         if (lbl) {
-          lbl.textContent = `☁️ 跨手册排查·${modeTxt}（无历史·${data.eligible_doc_count || 0}本已授权）`;
+          lbl.textContent = `跨手册深度排查（${detail}）`;
         }
         syncCloudCheckboxImageGuard();
       } else {

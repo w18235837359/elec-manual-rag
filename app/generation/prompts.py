@@ -116,7 +116,10 @@ def build_budgeted_messages(
         else ""
     )
     safety_note = f"\n[系统已提取强制安全警示供参考：{safety_summary_hint[:300]}]\n" if safety_summary_hint else ""
-    query_footer = f"{group_instruction}{cite_range_rule}{safety_note}\n用户问题：{query}\n请基于 <manual_context> 给出严谨、带 [1]~[{max(1, num_cites)}] 引用的回答："
+    query_footer = (
+        f"{group_instruction}{cite_range_rule}{safety_note}\n用户问题：{query}\n"
+        f"请基于上方说明书原文给出严谨、带 [1]~[{max(1, num_cites)}] 引用的回答（严禁在正文中提及 <manual_context> 等内部标签名）："
+    )
     footer_tokens = estimate_tokens(query_footer) + 32
 
     available_for_ctx = min(
