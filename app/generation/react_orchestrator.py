@@ -148,6 +148,43 @@ class CloudGatewayClient:
                 detail=type(exc).__name__,
             )
 
+    async def post_fallback_chat(self, payload: Dict[str, Any]) -> GatewayStepResponse:
+        """Call gateway's isolated automatic failover endpoint (`POST /v1/fallback/chat`)."""
+        if not self.base_url:
+            return GatewayStepResponse(
+                http_status=0,
+                status="connection_error",
+                decision="GATEWAY_UNCONFIGURED",
+                detail="cloud_gateway_url_empty",
+            )
+        url = self.guard.validate_url(f"{self.base_url}/v1/fallback/chat")
+        try:
+            resp = await self._client.post(url, headers=self._headers(), json=payload)
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+            usage = data.get("usage") or {}
+            return GatewayStepResponse(
+                http_status=resp.status_code,
+                status=str(data.get("status") or ("ok" if resp.status_code == 200 else "denied")),
+                decision=str(data.get("decision") or f"HTTP_{resp.status_code}"),
+                detail=str(data.get("detail") or data.get("message") or ""),
+                provider_mode=str(data.get("provider_mode") or ""),
+                model=str(data.get("model") or ""),
+                content=str(data.get("content") or "").strip(),
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+            )
+        except Exception as exc:
+            logger.warning("Failed calling gateway fallback (%s): %s", type(exc).__name__, exc)
+            return GatewayStepResponse(
+                http_status=0,
+                status="connection_error",
+                decision="GATEWAY_UNREACHABLE",
+                detail=type(exc).__name__,
+            )
+
 
 class ControlledReactRunner:
     """Executes bounded multi-step Track-C ReAct evidence gathering and gateway synthesis."""

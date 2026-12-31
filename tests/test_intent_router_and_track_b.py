@@ -652,3 +652,50 @@ def test_verifier_does_not_cross_bleed_different_anchors_or_unmentioned_anchor()
     )
     assert rep.passed is True
     assert rep.value_conflicts == []
+
+
+def test_verifier_does_not_false_positive_on_terminal_curve_single_values() -> None:
+    """Regression: MD310 P.98/P.191 AI1 curve breakpoints (0.00V / 5.00V) must not false-block a 0V~10V answer."""
+    v = DeterministicVerifier()
+    contexts = [
+        "F4-13 AI1 最小输入出厂值 0.00V，AI1 模拟量输入电压范围为 0V~10V。",
+        "A6-12 AI 曲线 5 拐点 2 输入出厂值 5.00V，用于 AI1~AI3 曲线选择。",
+    ]
+    meta = [
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 98, "page_end": 98},
+        {"doc_id": "doc_md310", "file_name": "inovance-md310.pdf", "page_start": 191, "page_end": 192},
+    ]
+    rep = v.verify(
+        answer="MD310 的 AI1 电压输入范围为 0V~10V [1]。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is True
+    assert rep.strict_should_downgrade is False
+    assert rep.value_conflicts == []
+
+
+def test_verifier_still_blocks_single_value_conflict_for_specific_param_anchor() -> None:
+    """Non-terminal specific anchors (e.g. 额定电流 / F4-13) must still hard-block single-value conflicts."""
+    v = DeterministicVerifier()
+    contexts = [
+        "规格表：额定电流为 300A。",
+        "附录说明：额定电流为 250A。",
+    ]
+    meta = [
+        {"doc_id": "doc_x", "file_name": "x.pdf", "page_start": 12, "page_end": 12},
+        {"doc_id": "doc_x", "file_name": "x.pdf", "page_start": 88, "page_end": 88},
+    ]
+    rep = v.verify(
+        answer="该设备额定电流为 300A [1]。",
+        context_texts=contexts,
+        num_citations=2,
+        strict_mode=True,
+        context_meta=meta,
+    )
+    assert rep.passed is False
+    assert rep.strict_should_downgrade is True
+    assert len(rep.value_conflicts) == 1
+    assert rep.value_conflicts[0]["anchor"] == "额定电流"

@@ -715,3 +715,169 @@ async def test_track_c_excludes_image_requests_even_with_allow_cloud_true() -> N
     assert len(gw.payloads) == 0  # Gateway MUST NEVER be touched for image requests!
     assert llm.called == 1
     assert dict(events)["done"]["fallback_reason"] == "TRACK_C_IMAGE_EXCLUDED"
+
+
+# ---------------------------------------------------------------------------
+# 4. Sensitivity-Gated Automatic Failover Tests (Primary -> DeepSeek L1 / Local Backup L2+ -> Retrieval-Only)
+# ---------------------------------------------------------------------------
+class _FailingPrimaryLLM:
+    async def stream_chat(self, *args: Any, **kwargs: Any):
+        raise ConnectionError("Primary AutoDL 4080S offline")
+        yield  # pragma: no cover
+
+
+class _WorkingBackupLLM:
+    def __init__(self, reply: str = "本地备用模型回答：L3 内部参数为 24V [1]。") -> None:
+        self.reply = reply
+        self.called = 0
+
+    async def stream_chat(self, *args: Any, **kwargs: Any):
+        self.called += 1
+        yield self.reply, {"prompt_tokens": 90, "completion_tokens": 25}
+
+
+class _FailoverRetriever:
+    def __init__(self, sensitivity: SensitivityLevel, allow_egress: bool) -> None:
+        self.sensitivity = sensitivity
+        self.allow_egress = allow_egress
+
+    async def retrieve(self, **kwargs: Any) -> RetrievalOutcome:
+        parent = {
+            "parent_id": "p_fb_1",
+            "doc_id": "doc_fb_1",
+            "file_name": "manual.pdf",
+            "brand": "汇川",
+            "page_start": 10,
+            "page_end": 10,
+            "section_path": "3.2 端子说明",
+            "content": "控制电源为 24V，接线前请断电等待 10 min。",
+            "rerank_score": 0.90,
+            "has_safety_warning": False,
+            "global_safety_warnings": [],
+            "applicable_models": ["MD310"],
+        }
+        return RetrievalOutcome(
+            parents=[parent],
+            top5_parents_for_eval=[parent],
+            retrieval_meta=[],
+            rerank_meta=[],
+            top1_score=0.90,
+            passed_threshold=True,
+            distinct_block_models=["MD310"],
+            max_sensitivity=self.sensitivity,
+            referenced_doc_family_ids=["fam_fb"],
+            latency_ms=10,
+            doc_meta_map={
+                "doc_fb_1": {
+                    "doc_id": "doc_fb_1",
+                    "sensitivity": self.sensitivity.value,
+                    "allow_cloud_egress": self.allow_egress,
+                    "file_name": "manual.pdf",
+                }
+            },
+        )
+
+
+class _FallbackGatewayDouble:
+    def __init__(self, content: str = "DeepSeek 兜底回答：控制电源为 24V [1]。") -> None:
+        self.called = 0
+        self.content = content
+
+    async def post_fallback_chat(self, payload: Dict[str, Any]) -> GatewayStepResponse:
+        self.called += 1
+        return GatewayStepResponse(
+            http_status=200,
+            status="ok",
+            decision="ALLOW_AUTO_FALLBACK",
+            provider_mode="external_api_fallback",
+            model="deepseek-chat",
+            content=self.content,
+            prompt_tokens=150,
+            completion_tokens=40,
+        )
+
+
+@pytest.mark.asyncio
+async def test_failover_l1_allowed_goes_directly_to_deepseek_gateway() -> None:
+    settings = Settings(cloud_gateway_url="http://cloud-llm-gateway:8400")
+    gw = _FallbackGatewayDouble()
+    backup = _WorkingBackupLLM()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_FakePG(),  # type: ignore[arg-type]
+        retriever=_FailoverRetriever(SensitivityLevel.L1_PUBLIC, allow_egress=True),  # type: ignore[arg-type]
+        llm=_FailingPrimaryLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+        gateway_client=gw,  # type: ignore[arg-type]
+        backup_llm=backup,  # type: ignore[arg-type]
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 控制电源多少伏")]
+    events = _parse_sse(chunks)
+    assert gw.called == 1
+    assert backup.called == 0  # L1 goes straight to DeepSeek without waiting on local backup!
+    done = dict(events)["done"]
+    assert done["fallback_reason"] == "PRIMARY_DOWN_CLOUD_L1_FALLBACK"
+    assert done["gateway_decision"] == "ALLOW_AUTO_FALLBACK"
+
+
+@pytest.mark.asyncio
+async def test_failover_l3_never_touches_cloud_uses_local_backup() -> None:
+    settings = Settings(cloud_gateway_url="http://cloud-llm-gateway:8400")
+    gw = _FallbackGatewayDouble()
+    backup = _WorkingBackupLLM()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_FakePG(),  # type: ignore[arg-type]
+        retriever=_FailoverRetriever(SensitivityLevel.L3_CONFIDENTIAL, allow_egress=True),  # type: ignore[arg-type]
+        llm=_FailingPrimaryLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+        gateway_client=gw,  # type: ignore[arg-type]
+        backup_llm=backup,  # type: ignore[arg-type]
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 内部电源多少伏")]
+    events = _parse_sse(chunks)
+    assert gw.called == 0  # L3 MUST NEVER leave private network!
+    assert backup.called == 1
+    assert dict(events)["done"]["fallback_reason"] == "PRIMARY_DOWN_LOCAL_BACKUP"
+
+
+@pytest.mark.asyncio
+async def test_failover_l3_degrades_to_retrieval_only_when_all_private_llms_down() -> None:
+    settings = Settings(cloud_gateway_url="http://cloud-llm-gateway:8400")
+    gw = _FallbackGatewayDouble()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_FakePG(),  # type: ignore[arg-type]
+        retriever=_FailoverRetriever(SensitivityLevel.L3_CONFIDENTIAL, allow_egress=True),  # type: ignore[arg-type]
+        llm=_FailingPrimaryLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+        gateway_client=gw,  # type: ignore[arg-type]
+        backup_llm=None,
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 内部电源多少伏")]
+    events = _parse_sse(chunks)
+    assert gw.called == 0  # Zero leak even when everything is down!
+    assert "degraded" in [n for n, _ in events]
+    assert dict(events)["done"]["fallback_reason"] == "PRIMARY_AND_BACKUP_DOWN_RETRIEVAL_ONLY"
+
+
+@pytest.mark.asyncio
+async def test_failover_respects_l2_blocked_by_default_sensitivity_cap() -> None:
+    settings = Settings(cloud_gateway_url="http://cloud-llm-gateway:8400")
+    assert settings.fallback_max_sensitivity == SensitivityLevel.L1_PUBLIC
+    gw = _FallbackGatewayDouble()
+    backup = _WorkingBackupLLM()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_FakePG(),  # type: ignore[arg-type]
+        retriever=_FailoverRetriever(SensitivityLevel.L2_INTERNAL, allow_egress=True),  # type: ignore[arg-type]
+        llm=_FailingPrimaryLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+        gateway_client=gw,  # type: ignore[arg-type]
+        backup_llm=backup,  # type: ignore[arg-type]
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 公司内部参数")]
+    events = _parse_sse(chunks)
+    assert gw.called == 0  # Default cap L1_PUBLIC keeps L2 strictly inside private network!
+    assert backup.called == 1
+    assert dict(events)["done"]["fallback_reason"] == "PRIMARY_DOWN_LOCAL_BACKUP"

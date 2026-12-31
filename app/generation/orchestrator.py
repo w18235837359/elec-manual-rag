@@ -16,7 +16,7 @@ from app.core.auth import (
     assert_can_query_business_rag,
     filter_history_messages_by_access,
 )
-from app.core.config import SensitivityLevel, Settings
+from app.core.config import SENSITIVITY_RANK, SensitivityLevel, Settings
 from app.core.metrics import (
     CHAT_REQUESTS_TOTAL,
     CHAT_TTFT_SECONDS,
@@ -88,11 +88,13 @@ class RagOrchestrator:
         llm: LocalLLMClient,
         cipher: FieldCipher,
         gateway_client: Optional[CloudGatewayClient] = None,
+        backup_llm: Optional[LocalLLMClient] = None,
     ) -> None:
         self.settings = settings
         self.pg = pg
         self.retriever = retriever
         self.llm = llm
+        self.backup_llm = backup_llm
         self.cipher = cipher
         self.query_processor = QueryProcessor(llm)
         self.verifier = DeterministicVerifier()
@@ -579,7 +581,20 @@ class RagOrchestrator:
 
         # Guard D (低风险无型号新图防盲搜串台): 上传了图片、意图为高置信度低风险图面解读，
         # 但图片与提问中均未命中知识库已注册设备型号（且未手动指定型号/文档）时，
-        # 禁止凭通用电气词（“变频器/端子/接线”）全库跨设备盲捞无关手册，直接交由轨道 B 解读图面本身。
+        # 若图注/OCR 同时不包含精确手册章节号/图号（如 `图 3-4`、`3.2.2 主回路端子说明`），
+        # 则禁止凭通用电气词全库跨设备盲捞无关手册，直接交由轨道 B 解读图面本身；
+        # 若含精确章节号/图号（且未被 Guard A 拦掉外部品牌），则放行检索先尝试精准匹配库内手册。
+        import re as _re
+
+        _img_clue_text = " ".join(
+            [
+                str((image_analysis or {}).get("vlm_caption") or ""),
+                str((image_analysis or {}).get("ocr_text_full") or ""),
+            ]
+        )
+        _has_specific_manual_anchor = bool(
+            _re.search(r"图\s*\d+[-–.]\d+|表\s*\d+[-–.]\d+|\b\d+\.\d+\.\d+\s*[\u4e00-\u9fa5]{2,}", _img_clue_text)
+        )
         if (
             permission_blocked is None
             and missing_doc_reason is None
@@ -591,6 +606,7 @@ class RagOrchestrator:
             and not pq.detected_models
             and not selected_models
             and not narrow_doc_ids
+            and not _has_specific_manual_anchor
         ):
             missing_doc_reason = {
                 "reason": "DOCUMENT_NOT_FOUND",
@@ -1123,15 +1139,129 @@ class RagOrchestrator:
                             completion_tokens = usage["completion_tokens"]
                         #流式接收和流式推出
         except (ConcurrencyQueueTimeoutError, Exception) as exc:
-            # 优雅的“仅检索”降级机制！现场工程师仍可获取安全警告及按相关性排序的引用内容！
-            degraded = True
-            logger.warning("LLM unavailable or queue timeout; degrading to Retrieval-Only: %s", exc)
-            degraded_msg = (
-                "当前本地大模型推理繁忙或暂不可用，系统已自动切换为【纯检索降级模式】。"
-                "请直接查阅上方置顶安全警示与下方按相关性排序的原版手册切片及页码。"
+            # -----------------------------------------------------------------
+            # 按密级秒级容灾路由（主模型 4080S 不可用/关机/超时）：
+            #   1. 若无图片 + 全部召回父块满足 allow_cloud_egress=True 且密级 <= fallback_max_sensitivity
+            #      (默认 L1_PUBLIC) -> 直切 cloud-llm-gateway /v1/fallback/chat (如 DeepSeek API，零泄密审计)；
+            #   2. 否则（L2/L3/L4 或未授权文档或带图请求）-> 绝不外发公网！先试本地备模型 backup_llm；
+            #   3. 再不可用 -> 优雅降级为「纯检索原文切片」。
+            # -----------------------------------------------------------------
+            logger.warning("Primary LLM unavailable or queue timeout (%s); running sensitivity-gated failover", exc)
+            recovered = False
+            max_fb_rank = SENSITIVITY_RANK.get(self.settings.fallback_max_sensitivity, 1)
+            can_cloud_fallback = (
+                image_base64 is None
+                and self.gateway_client is not None
+                and bool(outcome.parents)
+                and SENSITIVITY_RANK.get(outcome.max_sensitivity, 99) <= max_fb_rank
+                and all(
+                    bool((outcome.doc_meta_map.get(str(p.get("doc_id") or "")) or {}).get("allow_cloud_egress"))
+                    and not p.get("truncated_for_multi_model")
+                    for p in outcome.parents
+                )
+                and user.role.value.lower() in self.settings.cloud_allowed_role_set
             )
-            answer_chunks = [degraded_msg] # 清空之前吐了一半的残缺内容 统一替换成降级提示
-            yield format_sse("degraded", {"message": degraded_msg, "reason": type(exc).__name__})
+
+            # 分支 1：合规低密文档 -> 直切网关外部 API（如 DeepSeek），严格校验哈希 + 无明文审计
+            if can_cloud_fallback and self.gateway_client is not None and not answer_chunks:
+                fb_evidences = [
+                    {
+                        "parent_id": str(p["parent_id"]),
+                        "doc_id": str(p["doc_id"]),
+                        "content": str(p["content"]),
+                        "file_name": str(p.get("file_name") or ""),
+                        "page_start": int(p.get("page_start") or 1),
+                        "page_end": int(p.get("page_end") or p.get("page_start") or 1),
+                    }
+                    for p in outcome.parents
+                    if p.get("parent_id") and p.get("doc_id") and p.get("content")
+                ]
+                if fb_evidences:
+                    fb_res = await self.gateway_client.post_fallback_chat(
+                        {
+                            "trace_id": trace_id,
+                            "user_id": user.user_id,
+                            "user_role": user.role.value,
+                            "cloud_consent": True,
+                            "has_image": False,
+                            "phase": "synthesize",
+                            "user_query": query,
+                            "tool_steps": [
+                                {
+                                    "call_id": "fb_1",
+                                    "tool_name": "search_manuals",
+                                    "tool_args": {"query": pq.standalone_query},
+                                    "evidences": fb_evidences,
+                                }
+                            ],
+                        }
+                    )
+                    gateway_decision = fb_res.decision
+                    if fb_res.status == "ok" and fb_res.content:
+                        recovered = True
+                        fallback_reason = "PRIMARY_DOWN_CLOUD_L1_FALLBACK"
+                        ttft_ms = int((time.monotonic() - t_start) * 1000)
+                        prompt_tokens = fb_res.prompt_tokens or prompt_tokens
+                        completion_tokens = fb_res.completion_tokens
+                        answer_chunks = [fb_res.content]
+                        yield format_sse(
+                            "react_step",
+                            {
+                                "step": 0,
+                                "max_steps": 0,
+                                "tool": "cloud_fallback",
+                                "status": "fallback",
+                                "message": "主模型暂不可用，已自动切换至授权低密云端 API 兜底作答（通过安全网关核验）...",
+                            },
+                        )
+                        if v_mode != "strict":
+                            yield format_sse("token", {"delta": fb_res.content})
+
+            # 分支 2：高密/未授权外发/云端兜底未命中 -> 尝试本地私有备用模型（全密级不出内网）
+            if not recovered and self.backup_llm is not None and not answer_chunks:
+                try:
+                    yield format_sse(
+                        "react_step",
+                        {
+                            "step": 0,
+                            "max_steps": 0,
+                            "tool": "local_backup",
+                            "status": "fallback",
+                            "message": "主模型暂不可用，已自动切换至本地私有备用模型作答（数据不出内网）...",
+                        },
+                    )
+                    async for delta, usage in self.backup_llm.stream_chat(
+                        messages=budgeted.messages,
+                        max_tokens=budgeted.max_output_tokens,
+                    ):
+                        if delta:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.monotonic() - t_start) * 1000)
+                            answer_chunks.append(delta)
+                            if v_mode != "strict":
+                                yield format_sse("token", {"delta": delta})
+                        if usage:
+                            if usage.get("prompt_tokens"):
+                                prompt_tokens = usage["prompt_tokens"]
+                            if usage.get("completion_tokens"):
+                                completion_tokens = usage["completion_tokens"]
+                    if answer_chunks:
+                        recovered = True
+                        fallback_reason = "PRIMARY_DOWN_LOCAL_BACKUP"
+                except Exception as bk_exc:
+                    logger.warning("Local backup LLM also unavailable: %s", bk_exc)
+                    answer_chunks = []
+
+            # 分支 3：全部模型均不可用 -> 优雅降级为「纯检索原文切片」（绝对零泄密）
+            if not recovered:
+                degraded = True
+                fallback_reason = fallback_reason or "PRIMARY_AND_BACKUP_DOWN_RETRIEVAL_ONLY"
+                degraded_msg = (
+                    "当前主模型及备用推理服务繁忙或暂不可用，系统已自动切换为【纯检索降级模式】。"
+                    "请直接查阅上方置顶安全警示与下方按相关性排序的原版手册切片及页码。"
+                )
+                answer_chunks = [degraded_msg]  # 清空之前吐了一半的残缺内容 统一替换成降级提示
+                yield format_sse("degraded", {"message": degraded_msg, "reason": type(exc).__name__})
             # # Step 8b:降级模式下仍然要输出安全警告和引用列表
         full_answer = "".join(answer_chunks).strip() # 把流式输出的所有片段拼接成完整答案
 

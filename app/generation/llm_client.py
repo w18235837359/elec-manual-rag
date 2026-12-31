@@ -93,9 +93,21 @@ class LocalLLMClient:
     `think=False` for Ollama native) and validates outbound URL via OutboundGuard.
     """
 
-    def __init__(self, settings: Settings, guard: OutboundGuard) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        guard: OutboundGuard,
+        *,
+        provider: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> None:
         self.settings = settings
-        self.base_url = settings.llm_base_url.rstrip("/")
+        self.provider = (provider or settings.llm_provider).strip().lower()
+        self.base_url = (base_url or settings.llm_base_url).rstrip("/")
+        self.api_key = api_key if api_key is not None else settings.llm_api_key
+        self.model_name = model_name or settings.llm_model_name
         guard.validate_url(self.base_url)
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -116,18 +128,19 @@ class LocalLLMClient:
         json_schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
-            "model": self.settings.llm_model_name,
+            "model": self.model_name,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": stream,
         }
-        if self.settings.llm_provider == "sglang":
+        if self.provider == "sglang":
             # Explicitly disable Qwen3 thinking mode in SGLang chat template!
             payload["chat_template_kwargs"] = {"enable_thinking": self.settings.llm_enable_thinking}
-        elif self.settings.llm_provider == "openai_compat" and not self.settings.llm_enable_thinking:
-            # LM Studio / llama.cpp OpenAI-compat disables Qwen3/Qwen3.5 reasoning_content cleanly
+        elif self.provider == "openai_compat" and not self.settings.llm_enable_thinking:
+            # LM Studio / llama.cpp / vLLM OpenAI-compat disables Qwen3/Qwen3.5/Qwen3.6 reasoning cleanly
             payload["reasoning_effort"] = "none"
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         if json_schema is not None:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -149,7 +162,7 @@ class LocalLLMClient:
     ) -> Dict[str, Any]:
         # Native Ollama /api/chat supports explicit `"think": false` + exact `num_ctx`
         payload: Dict[str, Any] = {
-            "model": self.settings.llm_model_name,
+            "model": self.model_name,
             "messages": messages,
             "stream": stream,
             "think": self.settings.llm_enable_thinking,
@@ -165,7 +178,7 @@ class LocalLLMClient:
 
     async def health(self) -> bool:
         try:
-            if self.settings.llm_provider == "ollama":
+            if self.provider == "ollama":
                 r = await self._client.get("/api/tags", timeout=3.0)
             else:
                 r = await self._client.get("/v1/models", timeout=3.0)
@@ -180,7 +193,7 @@ class LocalLLMClient:
         max_tokens: int = 256,
     ) -> Dict[str, Any]:
         """Non-streaming structured JSON completion for multi-turn rewrite & CRAG expansion."""
-        if self.settings.llm_provider == "ollama":
+        if self.provider == "ollama":
             payload = self.build_ollama_payload(
                 messages, max_tokens=max_tokens, temperature=0.0, stream=False, json_schema=json_schema
             )
@@ -191,7 +204,7 @@ class LocalLLMClient:
             payload = self.build_sglang_payload(
                 messages, max_tokens=max_tokens, temperature=0.0, stream=False, json_schema=json_schema
             )
-            headers = {"Authorization": f"Bearer {self.settings.llm_api_key}"}
+            headers = {"Authorization": f"Bearer {self.api_key}"}
             endpoint = "/chat/completions" if self.base_url.endswith("/v1") else "/v1/chat/completions"
             resp = await self._client.post(endpoint, json=payload, headers=headers)
             resp.raise_for_status()
@@ -212,7 +225,7 @@ class LocalLLMClient:
         limit = max_tokens or self.settings.max_output_tokens
         stripper = StreamThinkStripper()
 
-        if self.settings.llm_provider == "ollama":
+        if self.provider == "ollama":
             payload = self.build_ollama_payload(
                 messages, max_tokens=limit, temperature=temperature, stream=True
             )
@@ -240,7 +253,7 @@ class LocalLLMClient:
                 messages, max_tokens=limit, temperature=temperature, stream=True
             )
             payload["stream_options"] = {"include_usage": True}
-            headers = {"Authorization": f"Bearer {self.settings.llm_api_key}"}
+            headers = {"Authorization": f"Bearer {self.api_key}"}
             endpoint = "/chat/completions" if self.base_url.endswith("/v1") else "/v1/chat/completions"
             async with self._client.stream("POST", endpoint, json=payload, headers=headers) as resp:
                 resp.raise_for_status()

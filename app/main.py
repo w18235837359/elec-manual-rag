@@ -57,11 +57,35 @@ async def lifespan(app: FastAPI):
     await qdrant.ensure_collection_and_alias(settings.qdrant_prod_alias)
     await qdrant.ensure_collection_and_alias(settings.qdrant_baseline_alias)
 
+    llm = LocalLLMClient(settings, guard)
+    backup_llm = None
+    if (settings.llm_backup_base_url or "").strip() and (settings.llm_backup_model_name or "").strip():
+        try:
+            backup_llm = LocalLLMClient(
+                settings,
+                guard,
+                provider=settings.llm_backup_provider,
+                base_url=settings.llm_backup_base_url,
+                api_key=settings.llm_backup_api_key,
+                model_name=settings.llm_backup_model_name,
+            )
+            logger.info("Backup local LLM configured: %s (%s)", settings.llm_backup_model_name, settings.llm_backup_base_url)
+        except Exception as exc:
+            logger.warning("Skipping invalid LLM_BACKUP_* config: %s", exc)
+
     retriever = HybridRetriever(settings, pg, qdrant, model_client)
     gateway_client = (
         CloudGatewayClient(settings, guard) if (settings.cloud_gateway_url or "").strip() else None
     )
-    orchestrator = RagOrchestrator(settings, pg, retriever, llm, cipher, gateway_client=gateway_client)
+    orchestrator = RagOrchestrator(
+        settings,
+        pg,
+        retriever,
+        llm,
+        cipher,
+        gateway_client=gateway_client,
+        backup_llm=backup_llm,
+    )
 
     app.state.settings = settings
     app.state.guard = guard
@@ -90,6 +114,8 @@ async def lifespan(app: FastAPI):
     await preview_client.close()
     if gateway_client is not None:
         await gateway_client.close()
+    if backup_llm is not None:
+        await backup_llm.close()
     await llm.close()
     await model_client.close()
     await qdrant.close()

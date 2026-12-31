@@ -78,6 +78,14 @@ class GatewaySettings(BaseSettings):
     cloud_user_daily_quota: int = 30
     cloud_global_daily_quota: int = 300
 
+    # Optional dedicated external API upstream for automatic L1 failover (e.g. DeepSeek API)
+    # when primary GPU / SGLang is offline. Leaves rag-app zero-public-egress intact!
+    fallback_max_sensitivity: str = "L1_PUBLIC"
+    fallback_cloud_api_base_url: str = ""
+    fallback_cloud_api_key: str = ""
+    fallback_cloud_model_name: str = "deepseek-chat"
+    fallback_cloud_extra_body_json: str = "{}"
+
     @property
     def pg_dsn(self) -> str:
         return (
@@ -268,6 +276,26 @@ def create_gateway_app(
         app.state.settings = cfg
         app.state.store = active_store
         app.state.upstream = active_upstream
+
+        fallback_upstream = None
+        if (cfg.fallback_cloud_api_base_url or "").strip():
+            try:
+                fb_extra = json.loads(cfg.fallback_cloud_extra_body_json or "{}")
+                if not isinstance(fb_extra, dict):
+                    fb_extra = {}
+            except Exception:
+                fb_extra = {}
+            fallback_upstream = UpstreamLLMClient(
+                provider_mode="external_api_fallback",
+                base_url=cfg.fallback_cloud_api_base_url,
+                api_key=cfg.fallback_cloud_api_key,
+                model_name=cfg.fallback_cloud_model_name,
+                allowed_hosts=cfg.allowed_upstream_host_list,
+                extra_body=fb_extra,
+                timeout_sec=cfg.cloud_upstream_timeout_sec,
+            )
+        app.state.fallback_upstream = fallback_upstream
+
         app.state.policy = CloudGatewayPolicyEngine(
             store=active_store,
             allowed_roles=cfg.allowed_role_set,
@@ -277,11 +305,14 @@ def create_gateway_app(
             model_name=cfg.cloud_model_name,
         )
         logger.info(
-            "cloud-llm-gateway started (mode=%s, model=%s)",
+            "cloud-llm-gateway started (mode=%s, model=%s, fallback_api=%s)",
             cfg.cloud_provider_mode,
             cfg.cloud_model_name,
+            bool(fallback_upstream),
         )
         yield
+        if fallback_upstream is not None:
+            await fallback_upstream.close()
         if upstream is None:
             await active_upstream.close()
         if store is None:
@@ -414,6 +445,140 @@ def create_gateway_app(
                 }
                 for tc in up_res.tool_calls
             ],
+            "usage": {
+                "prompt_tokens": up_res.prompt_tokens,
+                "completion_tokens": up_res.completion_tokens,
+            },
+        }
+
+    @gw_app.post("/v1/fallback/chat")
+    async def fallback_chat(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        """Automatic sensitivity-gated failover endpoint (e.g. DeepSeek API) when primary GPU is down.
+
+        Enforces the exact same least-privilege policy view, SHA-256 `content_hash` anti-tamper check,
+        internal sensitive dictionary blocking, and plaintext-free audit log (tagged `ALLOW_AUTO_FALLBACK`).
+        """
+        expected_secret = (cfg.cloud_gateway_shared_secret or "").strip()
+        if expected_secret and (authorization or "").strip() != f"Bearer {expected_secret}":
+            return JSONResponse(
+                status_code=401,
+                content={"status": "unauthorized", "decision": "DENY_AUTH", "message": "Invalid gateway token."},
+            )
+
+        fb_upstream = getattr(gw_app.state, "fallback_upstream", None)
+        if fb_upstream is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unconfigured",
+                    "decision": "FALLBACK_UNCONFIGURED",
+                    "message": "No FALLBACK_CLOUD_API_BASE_URL configured on gateway.",
+                },
+            )
+
+        try:
+            raw_body = await request.json()
+        except Exception:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "invalid_json", "decision": "DENY_SCHEMA", "message": "Invalid JSON body."},
+            )
+
+        # Force synthesize phase and mark auto-fallback sensitivity cap check
+        policy: CloudGatewayPolicyEngine = gw_app.state.policy
+        try:
+            req = await policy.check_raw_payload_and_parse(raw_body)
+            doc_ids, parent_ids = await policy.enforce_gates(req)
+        except GatewayPolicyError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "status": "denied",
+                    "decision": exc.decision,
+                    "detail": exc.detail,
+                    "message": exc.message,
+                },
+            )
+        except ValidationError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"status": "invalid_schema", "decision": "DENY_SCHEMA", "detail": str(exc.errors()[:3])},
+            )
+
+        # Enforce configurable fallback sensitivity ceiling (default L1_PUBLIC; L3/L4 NEVER allowed)
+        fb_rank_map = {"L1_PUBLIC": 1, "L2_INTERNAL": 2}
+        allowed_max_rank = fb_rank_map.get((cfg.fallback_max_sensitivity or "L1_PUBLIC").upper(), 1)
+        if doc_ids:
+            pol_map = await gw_app.state.store.get_doc_policies(doc_ids)
+            for did in doc_ids:
+                sens = str((pol_map.get(did) or {}).get("sensitivity") or "L4_RESTRICTED").upper()
+                if fb_rank_map.get(sens, 99) > allowed_max_rank:
+                    await gw_app.state.store.insert_audit_record(
+                        AuditRecord(
+                            trace_id=req.trace_id,
+                            user_id=req.user_id,
+                            provider_mode="external_api_fallback",
+                            model=fb_upstream.model_name,
+                            prompt_hash=compute_prompt_hash(req.user_query),
+                            prompt_len=len(req.user_query),
+                            doc_ids=doc_ids,
+                            parent_ids=parent_ids,
+                            cloud_consent=req.cloud_consent,
+                            gateway_decision="DENY_FALLBACK_SENSITIVITY",
+                            deny_detail=f"doc_sens={sens}>max={cfg.fallback_max_sensitivity}",
+                        )
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "status": "denied",
+                            "decision": "DENY_FALLBACK_SENSITIVITY",
+                            "message": f"安全网关拒绝兜底外发：文档密级 {sens} 超出容灾上限。",
+                        },
+                    )
+
+        messages, _ = build_gateway_messages(req.model_copy(update={"phase": "synthesize"}))
+        up_res = await fb_upstream.complete_step(messages=messages, tools=[], max_tokens=1024, temperature=0.0)
+
+        audit_decision = "ALLOW_AUTO_FALLBACK" if up_res.status == "ok" else up_res.decision
+        await gw_app.state.store.insert_audit_record(
+            AuditRecord(
+                trace_id=req.trace_id,
+                user_id=req.user_id,
+                provider_mode="external_api_fallback",
+                model=fb_upstream.model_name,
+                prompt_hash=compute_prompt_hash(req.user_query),
+                prompt_len=len(req.user_query),
+                doc_ids=doc_ids,
+                parent_ids=parent_ids,
+                cloud_consent=req.cloud_consent,
+                gateway_decision=audit_decision,
+                deny_detail=up_res.error_detail,
+                upstream_status=up_res.upstream_status,
+                latency_ms=up_res.latency_ms,
+            )
+        )
+
+        if up_res.status != "ok" or not up_res.content:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "status": "upstream_error",
+                    "decision": up_res.decision,
+                    "detail": up_res.error_detail,
+                    "content": "",
+                },
+            )
+
+        return {
+            "status": "ok",
+            "decision": "ALLOW_AUTO_FALLBACK",
+            "provider_mode": "external_api_fallback",
+            "model": fb_upstream.model_name,
+            "content": up_res.content,
             "usage": {
                 "prompt_tokens": up_res.prompt_tokens,
                 "completion_tokens": up_res.completion_tokens,

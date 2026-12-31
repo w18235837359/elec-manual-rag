@@ -416,9 +416,11 @@ input[type="checkbox"] {
   border-left: 5px solid var(--warn-border);
 }
 .safety-banner-head {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   font-weight: 700; font-size: 12.5px; margin-bottom: 4px;
 }
+.safety-banner-head > span:first-child { flex-shrink: 0; }
+.safety-banner-head > span:last-child { min-width: 0; text-align: right; word-break: break-word; opacity: 0.9; }
 .safety-banner summary { cursor: pointer; font-weight: 600; font-size: 12.5px; }
 
 /* Markdown Prose + Tables inside Assistant Replies */

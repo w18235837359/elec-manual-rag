@@ -238,6 +238,11 @@ def _normalize_anchor(raw: str) -> str:
     return re.sub(r"\s+", "", raw or "").upper()
 
 
+def _is_terminal_anchor(anchor_key: str) -> bool:
+    """Return True for generic I/O terminal names (AI1, AO1, DI1, DO1) that span many sub-parameters."""
+    return bool(re.match(r"^(?:AI|AO|DI|DO)[1-9]\d?$", anchor_key))
+
+
 def _is_entity_anchor(anchor_key: str) -> bool:
     """Return True for concrete terminal/parameter code identifiers (AI1, F4-00, etc.)."""
     return bool(re.match(r"^(?:(?:AI|AO|DI|DO)[1-9]\d?|[FPABHU]\d{1,2}-\d{2}|F[A-F]-\d{2})$", anchor_key))
@@ -331,14 +336,21 @@ def detect_conflicting_anchor_values(
     for (doc_key, anchor_key, dim), entries in buckets.items():
         if len(entries) < 2:
             continue
-        # Require same range/single shape pair to avoid flagging e.g. "0~10V" vs "rated 5V"
+        # Require same range/single shape pair to avoid flagging e.g. "0~10V" vs "rated 5V".
+        # For generic I/O terminal anchors (AI1/AO1/DI1/DO1), only range conflicts (e.g. 0~20mA vs 4~20mA)
+        # are reliable; standalone single values (curve breakpoints 5.00V, min input 0.00V, bias, etc.)
+        # belong to distinct function codes and would cause false positives.
         has_range_conflict = sum(1 for e in entries if e["qty"].high_base is not None) >= 2
-        has_single_conflict = sum(1 for e in entries if e["qty"].high_base is None) >= 2
+        has_single_conflict = (
+            (not _is_terminal_anchor(anchor_key))
+            and sum(1 for e in entries if e["qty"].high_base is None) >= 2
+        )
         if not (has_range_conflict or has_single_conflict):
             continue
+        is_range_conflict = has_range_conflict
         target_entries = (
             [e for e in entries if e["qty"].high_base is not None]
-            if has_range_conflict
+            if is_range_conflict
             else [e for e in entries if e["qty"].high_base is None]
         )
         # Double-check pairwise inequality (e.g. skip if all are equivalent)
@@ -354,6 +366,7 @@ def detect_conflicting_anchor_values(
                 "file_name": doc_names.get(doc_key, ""),
                 "anchor": anchor_key,
                 "dimension": dim,
+                "is_range": is_range_conflict,
                 "values": [
                     {"raw": e["raw"], "qty": e["qty"], "pages": e["pages"]}
                     for e in unique_entries
@@ -451,14 +464,21 @@ class DeterministicVerifier:
             for conf in raw_conflicts:
                 anchor = conf["anchor"]
                 dim = conf["dimension"]
+                is_range_conf = bool(conf.get("is_range", False))
                 # Only trigger when the answer actually discusses this anchor
                 if anchor not in ans_norm_upper:
                     continue
-                # Collect answer quantities bound to this anchor (same dimension);
-                # fallback to all answer quantities of same dimension if phrased slightly apart.
-                bound_ans_qs = [q for ak, q in ans_anchor_pairs if ak == anchor and q.dimension == dim]
+                # Match shape strictly: range conflicts only check range quantities in the answer,
+                # single-value conflicts only check single quantities (prevents "0~10V" endpoint
+                # from falsely matching standalone "0.00V" and complaining about missing "5.00V").
+                def _shape_ok(q: CanonicalQuantity) -> bool:
+                    return (q.high_base is not None) if is_range_conf else (q.high_base is None)
+
+                bound_ans_qs = [
+                    q for ak, q in ans_anchor_pairs if ak == anchor and q.dimension == dim and _shape_ok(q)
+                ]
                 if not bound_ans_qs:
-                    bound_ans_qs = [q for q in ans_quantities if q.dimension == dim]
+                    bound_ans_qs = [q for q in ans_quantities if q.dimension == dim and _shape_ok(q)]
                 if not bound_ans_qs:
                     continue
 

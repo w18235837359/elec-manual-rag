@@ -172,12 +172,23 @@ class Settings(BaseSettings):
     min_rerank_score: float = Field(default=0.35)
     min_dense_score: Optional[float] = Field(default=None)
 
-    # Local LLM Inference (Ollama host default for B profile; SGLang for A profile)
+    # Local LLM Inference (Primary GPU / AutoDL / Ollama / SGLang)
     llm_provider: str = Field(default="ollama")  # ollama | sglang | openai_compat
     llm_base_url: str = Field(default="http://host.docker.internal:11434")
     llm_api_key: str = Field(default="local-no-key-required")
     llm_model_name: str = Field(default="qwen3:4b")
     llm_enable_thinking: bool = Field(default=False)
+
+    # Optional Local Backup LLM (for L2/L3/L4 or non-egress manuals when primary GPU is down)
+    llm_backup_provider: str = Field(default="openai_compat")
+    llm_backup_base_url: str = Field(default="")
+    llm_backup_api_key: str = Field(default="local-no-key-required")
+    llm_backup_model_name: str = Field(default="")
+
+    # Sensitivity-based automatic failover cap for DeepSeek/external API fallback via cloud-llm-gateway
+    # Default locked to L1_PUBLIC; changing to L2_INTERNAL in .env enables company-internal manuals
+    # that ALSO carry allow_cloud_egress=TRUE. L3/L4 are NEVER allowed to leave the private network.
+    fallback_max_sensitivity: SensitivityLevel = Field(default=SensitivityLevel.L1_PUBLIC)
 
     # Strict Per-Profile Context Window Hard Budgets
     llm_context_length: int = Field(default=4096)
