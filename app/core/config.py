@@ -257,6 +257,12 @@ class Settings(BaseSettings):
     vlm_unload_after_batch: bool = Field(default=True)
     vlm_request_timeout_sec: float = Field(default=90.0)
 
+    # Optional Local Backup VLM (intranet/Tailscale multimodal fallback when primary GPU VLM is offline)
+    vlm_backup_provider: str = Field(default="openai_compat")
+    vlm_backup_base_url: str = Field(default="")
+    vlm_backup_api_key: str = Field(default="local-no-key-required")
+    vlm_backup_model_name: str = Field(default="")
+
     # V2.3/V2.6 智能分级路由与轨道 B/C 灰度开关（默认全关，保证 v1 零回归）
     enable_intent_router: bool = Field(default=False)
     enable_vlm_fallback_explain: bool = Field(default=False)

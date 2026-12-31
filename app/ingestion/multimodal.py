@@ -313,12 +313,17 @@ class LocalVlmCaptionProvider(VlmCaptionProvider):
         settings: Settings,
         guard: OutboundGuard,
         evict_online_llm_first: bool = True,
+        *,
+        provider: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> None:
-        self.provider = settings.vlm_provider.lower().strip()
-        self.base_url = settings.vlm_base_url.rstrip("/")
+        self.provider = (provider or settings.vlm_provider).lower().strip()
+        self.base_url = (base_url or settings.vlm_base_url).rstrip("/")
         guard.validate_url(self.base_url)
-        self.api_key = settings.vlm_api_key
-        self.model_name = settings.vlm_model_name
+        self.api_key = api_key if api_key is not None else settings.vlm_api_key
+        self.model_name = model_name or settings.vlm_model_name
         self.unload_after_batch = settings.vlm_unload_after_batch
         self.timeout_sec = settings.vlm_request_timeout_sec
         self.evict_online_llm_first = evict_online_llm_first
@@ -468,6 +473,22 @@ def build_vlm_provider(settings: Settings, guard: OutboundGuard) -> VlmCaptionPr
     if not settings.enable_offline_vlm_caption:
         return DisabledVlmProvider()
     return LocalVlmCaptionProvider(settings, guard)
+
+
+def build_backup_vlm_provider(settings: Settings, guard: OutboundGuard) -> Optional[VlmCaptionProvider]:
+    if not settings.enable_offline_vlm_caption:
+        return None
+    if not (settings.vlm_backup_base_url or "").strip() or not (settings.vlm_backup_model_name or "").strip():
+        return None
+    return LocalVlmCaptionProvider(
+        settings,
+        guard,
+        evict_online_llm_first=False,
+        provider=settings.vlm_backup_provider,
+        base_url=settings.vlm_backup_base_url,
+        api_key=settings.vlm_backup_api_key,
+        model_name=settings.vlm_backup_model_name,
+    )
 
 
 # ==================== Three-Tier Fallback: PDF Native -> CPU OCR -> VLM ====================

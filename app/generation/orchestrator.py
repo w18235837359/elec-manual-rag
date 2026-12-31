@@ -39,6 +39,7 @@ from app.ingestion.multimodal import (
     VLM_CHAT_PHOTO_PROMPT,
     DisabledVlmProvider,
     NoopOcrProvider,
+    build_backup_vlm_provider,
     build_ocr_provider,
     build_vlm_provider,
     partition_chunks_for_rag,
@@ -147,45 +148,61 @@ class RagOrchestrator:
                     context_hint=ctx_hint,
                     prompt_override=VLM_CHAT_PHOTO_PROMPT, #现场故障排查拍照Prompt（防止把状态码臆断成接线端子）
                 )
-                if ocr_text:
-                    return {
-                        "status": "ocr_vlm_hybrid",
-                        "engine": f"{ocr_engine} + {cap.vlm_model}",
-                        "confidence": ocr_conf,
-                        "ocr_confidence": ocr_conf,
-                        "ocr_text_full": ocr_text_full,
-                        "vlm_caption": cap.caption_text,
-                        "extracted_hint": f"{cap.caption_text}\n[OCR精确文字] {ocr_text}",
-                    }
-                return {
-                    "status": "vlm_ok",
-                    "engine": cap.vlm_model,
-                    "ocr_confidence": 0.0,
-                    "ocr_text_full": "",
-                    "vlm_caption": cap.caption_text,
-                    "extracted_hint": cap.caption_text[:500],
-                }
             except Exception as exc:
-                logger.warning("Chat image VLM analysis failed gracefully: %s", exc)
-                if ocr_text:
+                logger.warning("Primary chat image VLM failed (%s); checking local backup VLM", exc)
+                cap = None
+                backup_vlm = build_backup_vlm_provider(self.settings, self._guard)
+                if backup_vlm is not None:
+                    try:
+                        cap = await backup_vlm.caption_diagram(
+                            image_bytes=img_bytes,
+                            doc_id="chat_upload",
+                            pdf_page_index=1,
+                            diagram_index=0,
+                            context_hint=ctx_hint,
+                            prompt_override=VLM_CHAT_PHOTO_PROMPT,
+                        )
+                    except Exception as bk_exc:
+                        logger.warning("Local backup VLM also failed: %s", bk_exc)
+                        cap = None
+                if cap is None:
+                    if ocr_text:
+                        return {
+                            "status": "ocr_ok",
+                            "engine": ocr_engine,
+                            "confidence": ocr_conf,
+                            "ocr_confidence": ocr_conf,
+                            "ocr_text_full": ocr_text_full,
+                            "vlm_caption": "",
+                            "extracted_hint": ocr_text,
+                        }
                     return {
-                        "status": "ocr_ok",
-                        "engine": ocr_engine,
-                        "confidence": ocr_conf,
-                        "ocr_confidence": ocr_conf,
-                        "ocr_text_full": ocr_text_full,
+                        "status": "vlm_error",
+                        "engine": getattr(vlm, "model_name", "vlm"),
+                        "ocr_confidence": 0.0,
+                        "ocr_text_full": "",
                         "vlm_caption": "",
-                        "extracted_hint": ocr_text,
+                        "extracted_hint": "",
+                        "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
                     }
+            if ocr_text:
                 return {
-                    "status": "vlm_error",
-                    "engine": getattr(vlm, "model_name", "vlm"),
-                    "ocr_confidence": 0.0,
-                    "ocr_text_full": "",
-                    "vlm_caption": "",
-                    "extracted_hint": "",
-                    "message": f"本地视觉模型识图调用异常（{exc}），已按您的文字描述完成检索。",
+                    "status": "ocr_vlm_hybrid",
+                    "engine": f"{ocr_engine} + {cap.vlm_model}",
+                    "confidence": ocr_conf,
+                    "ocr_confidence": ocr_conf,
+                    "ocr_text_full": ocr_text_full,
+                    "vlm_caption": cap.caption_text,
+                    "extracted_hint": f"{cap.caption_text}\n[OCR精确文字] {ocr_text}",
                 }
+            return {
+                "status": "vlm_ok",
+                "engine": cap.vlm_model,
+                "ocr_confidence": 0.0,
+                "ocr_text_full": "",
+                "vlm_caption": cap.caption_text,
+                "extracted_hint": cap.caption_text[:500],
+            }
         
         if ocr_text:
             return {
@@ -850,9 +867,34 @@ class RagOrchestrator:
                                     if usage.get("completion_tokens"):
                                         tb_completion_tokens = usage["completion_tokens"]
                     except (ConcurrencyQueueTimeoutError, Exception) as exc:
-                        tb_llm_failed = True
-                        fallback_reason = f"TRACK_B_LLM_ERROR:{type(exc).__name__}"
-                        logger.warning("Track B diagram explanation LLM failed; falling back to v1 refusal: %s", exc)
+                        if self.backup_llm is not None and not tb_chunks:
+                            logger.warning("Track B primary LLM failed (%s); switching to local backup LLM", exc)
+                            try:
+                                async for delta, usage in self.backup_llm.stream_chat(
+                                    messages=tb_budgeted.messages,
+                                    max_tokens=tb_budgeted.max_output_tokens,
+                                ):
+                                    if delta:
+                                        if tb_ttft_ms is None:
+                                            tb_ttft_ms = int((time.monotonic() - t_start) * 1000)
+                                        tb_chunks.append(delta)
+                                    if usage:
+                                        if usage.get("prompt_tokens"):
+                                            tb_prompt_tokens = usage["prompt_tokens"]
+                                        if usage.get("completion_tokens"):
+                                            tb_completion_tokens = usage["completion_tokens"]
+                                if tb_chunks:
+                                    fallback_reason = "TRACK_B_LOCAL_BACKUP"
+                                else:
+                                    tb_llm_failed = True
+                            except Exception as bk_exc:
+                                tb_llm_failed = True
+                                fallback_reason = f"TRACK_B_LLM_ERROR:{type(bk_exc).__name__}"
+                                logger.warning("Track B local backup LLM also failed: %s", bk_exc)
+                        else:
+                            tb_llm_failed = True
+                            fallback_reason = f"TRACK_B_LLM_ERROR:{type(exc).__name__}"
+                            logger.warning("Track B diagram explanation LLM failed; falling back to v1 refusal: %s", exc)
 
                     if not tb_llm_failed:
                         draft_answer = "".join(tb_chunks).strip()
