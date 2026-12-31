@@ -118,6 +118,7 @@ def select_parents_round_robin(
                 continue
             item = dict(cand)
             if tok > allowed_tok:
+                item["raw_content_for_hash"] = cand["content"]
                 ratio = allowed_tok / max(1, tok)
                 item["content"] = cand["content"][: max(180, int(len(cand["content"]) * ratio))] + "..."
                 item["token_count"] = allowed_tok

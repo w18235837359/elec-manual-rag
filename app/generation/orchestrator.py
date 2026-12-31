@@ -1149,18 +1149,31 @@ class RagOrchestrator:
             logger.warning("Primary LLM unavailable or queue timeout (%s); running sensitivity-gated failover", exc)
             recovered = False
             max_fb_rank = SENSITIVITY_RANK.get(self.settings.fallback_max_sensitivity, 1)
+            egress_all_ok = bool(outcome.parents) and all(
+                bool((outcome.doc_meta_map.get(str(p.get("doc_id") or "")) or {}).get("allow_cloud_egress"))
+                for p in outcome.parents
+            )
+            sens_ok = SENSITIVITY_RANK.get(outcome.max_sensitivity, 99) <= max_fb_rank
+            role_ok = user.role.value.lower() in self.settings.cloud_allowed_role_set
             can_cloud_fallback = (
                 image_base64 is None
                 and self.gateway_client is not None
                 and bool(outcome.parents)
-                and SENSITIVITY_RANK.get(outcome.max_sensitivity, 99) <= max_fb_rank
-                and all(
-                    bool((outcome.doc_meta_map.get(str(p.get("doc_id") or "")) or {}).get("allow_cloud_egress"))
-                    and not p.get("truncated_for_multi_model")
-                    for p in outcome.parents
-                )
-                and user.role.value.lower() in self.settings.cloud_allowed_role_set
+                and sens_ok
+                and egress_all_ok
+                and role_ok
             )
+            if not can_cloud_fallback:
+                logger.info(
+                    "Cloud auto-fallback skipped: has_image=%s gw=%s parents=%d sens=%s<=%s egress_all_ok=%s role_ok=%s",
+                    image_base64 is not None,
+                    self.gateway_client is not None,
+                    len(outcome.parents),
+                    outcome.max_sensitivity.value,
+                    self.settings.fallback_max_sensitivity.value,
+                    egress_all_ok,
+                    role_ok,
+                )
 
             # 分支 1：合规低密文档 -> 直切网关外部 API（如 DeepSeek），严格校验哈希 + 无明文审计
             if can_cloud_fallback and self.gateway_client is not None and not answer_chunks:
@@ -1168,7 +1181,7 @@ class RagOrchestrator:
                     {
                         "parent_id": str(p["parent_id"]),
                         "doc_id": str(p["doc_id"]),
-                        "content": str(p["content"]),
+                        "content": str(p.get("raw_content_for_hash") or p["content"]),
                         "file_name": str(p.get("file_name") or ""),
                         "page_start": int(p.get("page_start") or 1),
                         "page_end": int(p.get("page_end") or p.get("page_start") or 1),

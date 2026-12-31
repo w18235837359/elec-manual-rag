@@ -2732,6 +2732,8 @@ document.addEventListener("click", async (e) => {
         let detail = "";
         if (!data.gateway_reachable) {
           detail = `网关离线·自动回退本地`;
+        } else if (data.upstream_reachable === false) {
+          detail = `主算力离线·低密容灾就绪·${cnt}本已授权`;
         } else if (data.provider_mode === "self_hosted_sglang") {
           detail = `私有算力${modelLabel ? "·" + modelLabel : ""}·无历史·${cnt}本已授权`;
         } else {

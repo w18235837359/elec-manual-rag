@@ -111,11 +111,13 @@ async def get_cloud_track_status(
                 }
             )
 
+    upstream_info = gw_health.get("upstream") if isinstance(gw_health.get("upstream"), dict) else {}
     return {
         "enabled": enabled and role_allowed,
         "feature_enabled": enabled,
         "role_allowed": role_allowed,
         "gateway_reachable": bool(gw_health.get("reachable")),
+        "upstream_reachable": bool(upstream_info.get("reachable", True)) if gw_health.get("reachable") else False,
         "provider_mode": gw_health.get("provider_mode", ""),
         "model": gw_health.get("model", ""),
         "eligible_doc_count": len(eligible_docs),
