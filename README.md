@@ -1,6 +1,6 @@
-# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag` · v2.2.0)
+# 企业内网电气设备说明书生产级 RAG 系统 (`elec-manual-rag` · v2.7.0)
 
-面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**全本地私有化、自研垂类蒸馏 Embedding、三员分立权限受控、安全警示代码级置顶、沙箱原图双水印阅览、三层多模态识图兜底**的企业级 RAG 平台。
+面向工业电气设备说明书（变频器、PLC、断路器、伺服驱动器等）场景设计的**私有化部署、自研垂类蒸馏 Embedding、三员分立权限受控、安全警示代码级置顶、沙箱原图双水印阅览、三轨道智能分级路由、独立安全网关受控 ReAct、电气端子拓扑图谱（Graph-in-PG）、事务性 Outbox 双向对账、过载降级梯子与按密级四级高可用容灾**的企业级 RAG 平台（全栈 100+ 文件 / 28,000+ 行源码与测试）。
 
 > **配套开源垂类向量模型（ModelScope）**：[`wenshijie/elec-e5-small-v1`](https://modelscope.cn/models/wenshijie/elec-e5-small-v1)  
 > 基于 17 本多品牌权威电气手册切书 + `BAAI/bge-reranker-v2-m3` Cross-Encoder Listwise KL 散度知识蒸馏微调（118M / 384 维，纯 CPU 10~30ms，0 显存占用），通过 **PG 备份重索引 + Qdrant Alias 蓝绿零停机切换**无缝上线。
@@ -58,8 +58,37 @@
 * **三层兜底引擎（PDF 原生 → CPU `RapidOCR` → VLM）**：
   * 入库端对扫描页或稀疏文本页自动走 CPU `RapidOCR`（0 显存占用、150 DPI、15s 硬超时、SHA-256 跨版本缓存、低置信度隔离），必要时兜底 VLM；
   * 离线批注工具 `app/ingestion/vlm_caption_batch.py` 支持 **6GB 显存冷加载会话**（跑完必卸载释放显存）、断点续跑（`diagram_captions`）与双向量写入 Qdrant 生产库。
-* **聊天现场识图（OCR + VLM 混合模式）**：聊天框支持「📷 传图 / `Ctrl+V` 贴图」（PNG/JPEG/WebP 魔数校验 ≤ 4 MB），自动缩放至 ≤ 768px 转 JPEG，本地 CPU `RapidOCR` 提取屏幕/铭牌精确字符 + 本地多模态模型（如 LM Studio `Qwen3.5-4B` Vision）融合识别后直通 RAG 检索，用户气泡固定展示原图并支持点击放大。
+* **聊天现场识图（OCR + VLM 混合模式）**：聊天框支持「📷 传图 / `Ctrl+V` 贴图」（PNG/JPEG/WebP 魔数校验 ≤ 4 MB），自动缩放至 ≤ 768px 转 JPEG，本地 CPU `RapidOCR` 提取屏幕/铭牌精确字符 + 多模态模型（主力 AutoDL 4080S `Qwen3.6-35B-A3B-AWQ` 视觉塔 / 本地 LM Studio 备用 VLM）融合识别后直通 RAG 检索，识图结果默认折叠为状态条可展开查看，用户气泡固定展示原图并支持点击放大。
 * **加密评测飞轮**：支持在反馈台账一键沉淀至评测回归集，严格隔离回归集（`regression`）与验收集（`holdout`），提供近重复去重（`eval/dedup.py`）与配对非劣效统计检验（`eval/paired_non_inferiority.py`）。
+
+### 6. 三轨道智能路由、独立安全网关与受控跨手册 ReAct（V2.6）
+* **纯 CPU 确定性意图路由（`app/generation/intent_router.py`）**：零 LLM 延迟完成三轨分流——**轨道 A**（库内原厂手册合规直查）、**轨道 B**（库外陌生图纸 VLM 概览 + 强制橙色 `WARNING` 免责警示，高危接线/调参提问绝不放开）、**轨道 C**（跨多本手册多步受控 ReAct）；同步内置外部品牌防串台词表、目录页过滤器（`is_toc_snippet()`）、新图免历史污染与精确图号/章节号 Guard D 放行。
+* **独立安全网关 `cloud-llm-gateway`（端口 `8400`）**：
+  * 仅持 PostgreSQL 最小权限角色 `gateway_ro`（仅可读 `v_doc_cloud_policy`、`v_parent_cloud_hashes`、`cloud_blocked_terms`，零权限访问 `documents` / `parent_chunks` / `messages` / `users`）；
+  * **五道硬防线**：只收结构化 `tool_steps` 拒裸 `messages` / 历史对话、强制单文档 `allow_cloud_egress=TRUE` 显式授权（仅 `sec_admin` / `super_admin` 可切）、原文 SHA-256 `content_hash` 防篡改核验、双层敏感词拦截（内网 IP / 手机号 / 专有密词）、无明文 Append-Only 审计表 `cloud_egress_audit`；
+  * 统一兼容自建 vLLM / SGLang 与外部 OpenAI API，内置畸形 Tool Call 容错并静默降级回轨道 A。
+* **受控 ReAct 跨手册取证（`app/generation/react_orchestrator.py`）**：严格受限 `max_steps=3 / max_parallel=2 / max_tool_calls=5 / 2 per tool, 10 total`，硬过滤 0 命中时自动软重捞（始终保持 `cloud_egress_only=True`）；底栏动态展示当前通道与模型状态（如 `私有算力·Qwen3.6-35B-A3B-AWQ` / `主算力离线·低密容灾就绪`）。
+* **同手册多数值冲突硬检测（`app/generation/verifier.py`）**：按 `(doc_id, anchor, dimension)` 自动检测同手册同一参数的多个冲突数值，禁止模型静默挑单值作答（漏报在 `strict` 下强制拦截），并支持双单位范围规范化（`4mA~20mA`、`0V~10V`）与端子锚点范围对齐防误杀。
+
+### 7. 云边分离部署与按密级四级高可用容灾（V2.6）
+* **云边协同双机形态**：2 核 8G 云服务器常驻检索与状态层（PG / Qdrant / `model-service` 异步批处理精排 / `cloud-llm-gateway`），GPU 算力机（如 AutoDL `RTX 4080 SUPER 32GB`）离线部署官方对齐版 `Qwen3.6-35B-A3B-AWQ`（Marlin Int4 + FP8 KV + 27 层视觉塔一鱼两吃，经 SSH 反向隧道回连），**Embedding 与 Reranker 留在云服务器 CPU 以确保 GPU 关机时检索不断服**。
+* **四级永不瘫痪容灾矩阵（实机全链路验收通过）**：
+  1. **主力在线**：AutoDL 4080S `Qwen3.6-35B-A3B-AWQ` 承接轨道 A / B（VLM）/ C（ReAct）；
+  2. **主算力离线 · 合规低密文本**：无图且全部召回父块满足密级 `≤ FALLBACK_MAX_SENSITIVITY`（默认 `L1_PUBLIC`）且 `allow_cloud_egress=TRUE` → 经安全网关 `/v1/fallback/chat` 自动秒切外部 API（如 DeepSeek，SHA-256 校验 + `ALLOW_AUTO_FALLBACK` 无明文审计，实测端到端 `8.6s`）；
+  3. **主算力离线 · 高密文本 / 传图 VLM / 轨道 B**：绝不外发公网，自动经 Tailscale 加密内网切本地私有备用模型（`LLM_BACKUP_*` + `VLM_BACKUP_*`）；
+  4. **全模型离线**：毫秒级优雅降级为 **Retrieval-Only 纯检索模式**（保留强制置顶 `DANGER` 警示与精准原文切片）。
+
+### 8. 电气端子拓扑图谱（Graph-in-PG）、事务性 Outbox 与过载降级梯子（V2.7）
+* **电气端子与接线拓扑图谱（`v2_5_wiring_graph.sql` + `scripts/extract_wiring_graph.py`）**：
+  * 基于现有 PostgreSQL 构建强 Schema 图谱（节点表 `wiring_terminals` + 边表 `wiring_edges` + 可核验快照表 `wiring_graph_snapshots`，零 Neo4j 运维负担），并将已授权 L1 快照并入 `v_parent_cloud_hashes` 视图，完整继承安全网关 SHA-256 防篡改核验；
+  * 离线抽取脚本内置**原文防幻觉硬校验**（剔除原文未出现的编造端子/边），支持 `--dry-run` 预览与 `--apply` 幂等落库；
+  * **双轨道无缝融合**：轨道 C 新增第 3 个受控只读工具 `query_wiring_graph`（0ms 精排直出跨型号端子/跳线精准对比，未抽图谱自动回退文本检索）；轨道 A 对**发图（含手画接线草图）/ 端子问句**自动注入当前用户权限内的原厂标准端子图谱卡，实现现场图与原厂图谱对照查错。
+* **PG ↔ Qdrant 事务性 Outbox 与双向对账（`v2_6_outbox_consistency.sql`）**：
+  * 消灭“双写幽灵”：文档软删等状态变更与 `index_outbox` 任务写入**同一 PG 事务**；`rag-worker` 通过 `FOR UPDATE SKIP LOCKED` 优先幂等消费 Outbox（删孤儿点 / 从 PG `child_chunks` 自愈补点 + 指数退避重试）；
+  * 每 10 分钟定时 `reconcile_and_purge()` 升级为**双向对账**：清理 `soft_deleted` 与 `failed` 文档在 Qdrant 中的孤儿点，并核对所有生效手册 PG `COUNT(child_chunks)` 与 Qdrant 实际点数，发现缺失自动写 Outbox 自愈补齐。
+* **2 核 CPU 过载快速拒绝与四级降级梯子**：
+  * `model-service /v1/rerank` 内置有界并发准入（默认 `RERANK_MAX_CONCURRENCY=1`、`RERANK_MAX_INFLIGHT=2`），超额并发毫秒级返回 **HTTP 429 `RERANK_OVERLOADED`**，防止无界排队拖垮全体延迟（`/health` 暴露在飞数与拒绝计数）；
+  * `HybridRetriever` 收到 429 立即跳过精排、按 Qdrant Hybrid RRF 序直出并向前端推送 **「快速模式（跳过精排 · RRF 直出）」** 提示，构成完整四级过载降级梯子：**正常精排 → RRF 快速模式 → 纯检索原文切片 → 快速拒绝**。
 
 ---
 
@@ -87,6 +116,7 @@ chmod +x scripts/*.sh
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 ```
 * 如需独立 OCR 微服务容器：追加 `--profile ocr`。
+* 如需启用独立安全网关与轨道 C / 低密自动容灾：追加 `--profile cloud-gateway`（在 `.env` 配置 `ENABLE_INTENT_ROUTER=true`、`ENABLE_VLM_FALLBACK_EXPLAIN=true`、`ENABLE_CONTROLLED_REACT=true` 及 `CLOUD_GATEWAY_URL=http://cloud-llm-gateway:8400`；可选配置 `FALLBACK_CLOUD_API_*` 与本地内网 `LLM_BACKUP_*` / `VLM_BACKUP_*`）。
 * 如在 Linux GPU 服务器切换 **SGLang 容器推理（A 档）**：`./scripts/start.sh --profile sglang`。
 
 ### 3. 访问地址
@@ -102,12 +132,16 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 ## 离线图注、压测与自动化测试
 
 ```bash
-# 1. 运行全量单元与安全防绕过测试（72 项）
+# 1. 运行全量单元、三轨道路由、安全网关红队、按密级容灾、端子图谱与过载保护回归测试
 python -m unittest discover -s tests -q
-# 或使用 pytest：
-pytest -v
+# 或使用 pytest（含 Phase 1/2/冲突检测/容灾/图谱/Outbox/过载保护 40 项专项回归）：
+pytest -v tests/test_intent_router_and_track_b.py tests/test_cloud_gateway_and_track_c.py
 
-# 2. V2.2 离线图注批处理与双向量入库（支持 --dry-run / --persist / --index）
+# 2. V2.7 离线抽取原厂手册电气端子与接线拓扑图谱（支持 --dry-run 预览 / --apply 幂等落库）
+python scripts/extract_wiring_graph.py --models MD310,CP320 --dry-run
+python scripts/extract_wiring_graph.py --models MD310,CP320 --apply
+
+# 3. V2.2 离线图注批处理与双向量入库（支持 --dry-run / --persist / --index）
 python -m app.ingestion.vlm_caption_batch --doc-id <DOC_ID> --persist --index
 
 # 3. 硬件压测摸底（实测 TTFT、解码速度、并发排队与降级率）
