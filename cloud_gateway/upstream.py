@@ -80,6 +80,11 @@ def _validate_tool_arguments(tool_name: str, args: Dict[str, Any]) -> Optional[s
         if not isinstance(fc, str) or not fc.strip():
             return "missing_required_fault_code"
         return None
+    if tool_name == "query_wiring_graph":
+        m = args.get("model")
+        if not isinstance(m, str) or not m.strip():
+            return "missing_required_model"
+        return None
     return f"unknown_tool:{tool_name}"
 
 

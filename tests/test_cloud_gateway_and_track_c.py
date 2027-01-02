@@ -280,7 +280,7 @@ async def test_gateway_valid_payload_passes_and_wraps_untrusted_evidence() -> No
     assert parent_ids == ["p_l1_ok"]
 
     msgs, tools = build_gateway_messages(req)
-    assert len(tools) == 2
+    assert len(tools) == 3
     assert msgs[0]["role"] == "system"
     tool_msg = [m for m in msgs if m["role"] == "tool"][0]
     assert "<untrusted_manual_evidence>" in tool_msg["content"]
@@ -881,3 +881,160 @@ async def test_failover_respects_l2_blocked_by_default_sensitivity_cap() -> None
     assert gw.called == 0  # Default cap L1_PUBLIC keeps L2 strictly inside private network!
     assert backup.called == 1
     assert dict(events)["done"]["fallback_reason"] == "PRIMARY_DOWN_LOCAL_BACKUP"
+
+
+def test_wiring_graph_extractor_grounding_and_snapshot_markdown() -> None:
+    from scripts.extract_wiring_graph import build_wiring_snapshot_markdown, validate_extracted_graph_items
+
+    src = "表 3-3 控制回路端子说明：AI1 模拟量输入 0V~10V / 4mA~20mA（J14跳线选择）；漏型出厂默认将 OP 与 +24V 短接。"
+    raw = {
+        "terminals": [
+            {
+                "terminal_code": "AI1",
+                "terminal_group": "模拟量输入",
+                "signal_spec": "0V~10V / 4mA~20mA",
+                "jumper_ref": "J14",
+                "jumper_default": "默认电压",
+                "diagram_ref": "表 3-3",
+            },
+            {
+                "terminal_code": "X99_FAKE",  # Hallucinated -> MUST be dropped!
+                "terminal_group": "未知",
+                "signal_spec": "999V",
+            },
+        ],
+        "edges": [
+            {
+                "src_node": "OP",
+                "dst_node": "+24V",
+                "relation_type": "short_circuit",
+                "wire_spec": "短接片",
+                "condition": "漏型出厂默认",
+            },
+            {
+                "src_node": "OP",
+                "dst_node": "X99_FAKE",  # Hallucinated dst -> MUST be dropped!
+                "relation_type": "connects_to",
+            },
+        ],
+    }
+    terms, edges = validate_extracted_graph_items(raw, src)
+    assert len(terms) == 1 and terms[0]["terminal_code"] == "AI1"
+    assert len(edges) == 1 and edges[0]["src_node"] == "OP" and edges[0]["dst_node"] == "+24V"
+
+    md = build_wiring_snapshot_markdown(
+        device_model="MD310",
+        file_name="inovance-md310.pdf",
+        terminals=[{**terms[0], "page_num": 34}],
+        edges=[{**edges[0], "page_num": 36}],
+    )
+    assert "MD310" in md and "AI1" in md and "J14" in md and "short_circuit" in md and "X99_FAKE" not in md
+
+
+@pytest.mark.asyncio
+async def test_track_c_query_wiring_graph_fast_path_and_gateway_validation() -> None:
+    from unittest.mock import MagicMock
+    from app.generation.react_orchestrator import ControlledReactRunner
+    from cloud_gateway.policy import ALLOWED_REACT_TOOLS
+    from cloud_gateway.upstream import _validate_tool_arguments
+
+    assert "query_wiring_graph" in ALLOWED_REACT_TOOLS
+    assert _validate_tool_arguments("query_wiring_graph", {"model": "MD310", "terminal": "AI1"}) is None
+    assert _validate_tool_arguments("query_wiring_graph", {}) == "missing_required_model"
+
+    class _GraphPG:
+        async def get_allowed_doc_ids_and_families(self, **kwargs: Any):
+            return (
+                ["doc_md310"],
+                {"fam_md310"},
+                {"doc_md310": {"file_name": "inovance-md310.pdf", "brand": "汇川", "doc_version": "v1.0"}},
+            )
+
+        async def query_wiring_graph_snapshots(self, **kwargs: Any):
+            return [
+                {
+                    "parent_id": "wg_doc_md310_MD310",
+                    "doc_id": "doc_md310",
+                    "device_model": "MD310",
+                    "content": "【电气端子与接线拓扑图谱】MD310 AI1: 0V~10V / 4mA~20mA (J14)",
+                    "content_hash": "abc",
+                    "page_start": 34,
+                    "page_end": 36,
+                    "terminal_count": 12,
+                    "edge_count": 4,
+                    "file_name": "inovance-md310.pdf",
+                    "brand": "汇川",
+                    "doc_version": "v1.0",
+                    "allow_cloud_egress": True,
+                    "sensitivity": "L1_PUBLIC",
+                }
+            ]
+
+    class _GraphRetriever:
+        def __init__(self) -> None:
+            self.pg = _GraphPG()
+
+    settings = Settings(cloud_gateway_url="http://cloud-llm-gateway:8400")
+    runner = ControlledReactRunner(
+        settings=settings,
+        retriever=_GraphRetriever(),  # type: ignore[arg-type]
+        gateway_client=MagicMock(),
+    )
+    parents, outcome, leaked = await runner._run_local_tool(
+        user=_test_user(),
+        tool_name="query_wiring_graph",
+        tool_args={"model": "MD310", "terminal": "AI1"},
+        narrow_doc_ids=None,
+        selected_brands=None,
+        selected_models=None,
+    )
+    assert leaked is False
+    assert len(parents) == 1
+    assert parents[0]["parent_id"] == "wg_doc_md310_MD310"
+    assert outcome.top1_score == 1.0
+
+
+@pytest.mark.asyncio
+async def test_track_a_wiring_query_auto_injects_wiring_graph_snapshot() -> None:
+    captured_messages: List[Any] = []
+
+    class _CaptureLLM:
+        async def stream_chat(self, messages: Sequence[Dict[str, str]], max_tokens: int):
+            captured_messages.extend(messages)
+            yield "根据端子图谱，MD310 的 AI1 支持 0V~10V 与 4mA~20mA（J14 跳线）[2]。", {
+                "prompt_tokens": 200,
+                "completion_tokens": 40,
+            }
+
+    class _GraphAwarePG(_FakePG):
+        async def query_wiring_graph_snapshots(self, **kwargs: Any):
+            return [
+                {
+                    "parent_id": "wg_doc_fb_1_MD310",
+                    "doc_id": "doc_fb_1",
+                    "device_model": "MD310",
+                    "content": "【电气端子与接线拓扑图谱】MD310 AI1 0V~10V / 4mA~20mA J14 跳线",
+                    "content_hash": "hash_wg",
+                    "page_start": 34,
+                    "page_end": 36,
+                    "terminal_count": 10,
+                    "edge_count": 3,
+                    "file_name": "inovance-md310.pdf",
+                    "brand": "汇川",
+                    "doc_version": "v1.0",
+                }
+            ]
+
+    settings = Settings()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_GraphAwarePG(),  # type: ignore[arg-type]
+        retriever=_FailoverRetriever(SensitivityLevel.L1_PUBLIC, allow_egress=True),  # type: ignore[arg-type]
+        llm=_CaptureLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 的 AI1 端子和跳线怎么接？")]
+    events = _parse_sse(chunks)
+    cites = dict(events)["citations"]["citations"]
+    assert any("电气端子与接线拓扑图谱" in str(c.get("section_path") or "") for c in cites)
+    assert any("电气端子与接线拓扑图谱" in str(m.get("content") or "") for m in captured_messages)

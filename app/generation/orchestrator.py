@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -1106,6 +1107,62 @@ class RagOrchestrator:
         )
         if pinned_warnings["expanded"] or pinned_warnings["collapsed"]:
             yield format_sse("safety_warning", pinned_warnings)
+
+        # Step 5b: 发图或端子/跳线/接线问句 -> 自动注入当前用户权限内的原厂标准端子图谱卡（Graph-in-PG）
+        wants_wiring_graph = (
+            image_base64 is not None
+            or bool(
+                re.search(
+                    r"(?:端子|跳线|接线|回路|短接|漏型|源型|AI\d|AO\d|DI\d|DO\d|CN\d|\bJ\d{1,2}\b)",
+                    effective_query,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if wants_wiring_graph and outcome.doc_meta_map and hasattr(self.pg, "query_wiring_graph_snapshots"):
+            graph_models: List[str] = []
+            for m in list(pq.detected_models or []) + [
+                str(p.get("device_model") or "") for p in outcome.parents
+            ]:
+                ms = m.strip()
+                if ms and ms.upper() not in {x.upper() for x in graph_models}:
+                    graph_models.append(ms)
+                if len(graph_models) >= 2:
+                    break
+            existing_pids = {str(p.get("parent_id") or "") for p in outcome.parents}
+            allowed_doc_ids = list(outcome.doc_meta_map.keys())
+            for gm in graph_models:
+                try:
+                    snaps = await self.pg.query_wiring_graph_snapshots(
+                        allowed_doc_ids=allowed_doc_ids,
+                        device_model=gm,
+                        limit=1,
+                    )
+                except Exception as wg_exc:
+                    logger.debug("Track-A wiring graph lookup skipped (%s): %s", gm, wg_exc)
+                    snaps = []
+                for s in snaps:
+                    sid = str(s.get("parent_id") or "")
+                    did = str(s.get("doc_id") or "")
+                    if not sid or sid in existing_pids or did not in outcome.doc_meta_map:
+                        continue
+                    meta = outcome.doc_meta_map[did]
+                    outcome.parents.append(
+                        {
+                            "parent_id": sid,
+                            "doc_id": did,
+                            "file_name": str(s.get("file_name") or meta.get("file_name") or ""),
+                            "brand": str(s.get("brand") or meta.get("brand") or ""),
+                            "doc_version": str(s.get("doc_version") or meta.get("doc_version") or ""),
+                            "device_model": str(s.get("device_model") or gm),
+                            "page_start": int(s.get("page_start") or 1),
+                            "page_end": int(s.get("page_end") or s.get("page_start") or 1),
+                            "section_path": f"电气端子与接线拓扑图谱 ({s.get('terminal_count', 0)}端子/{s.get('edge_count', 0)}接线)",
+                            "content": str(s.get("content") or ""),
+                            "rerank_score": 1.0,
+                        }
+                    )
+                    existing_pids.add(sid)
 
         # Step 6:输出结构化引用（包含确切页码及摘录片段），并提取仅用于检索的图表说明文字。
         gen_parents, _locate_only = partition_chunks_for_rag(outcome.parents) # 可信文本 不可信文本

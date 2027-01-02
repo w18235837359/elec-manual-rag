@@ -1932,3 +1932,94 @@ class PostgresRepository:
                     tuple(params),
                 )
                 return [dict(r) for r in await cur.fetchall()]
+
+    # -------------------------------------------------------------------------
+    # V2.5 Electrical Terminal & Wiring Topology Graph (Graph-in-PG)
+    # -------------------------------------------------------------------------
+    async def query_wiring_graph_snapshots(
+        self,
+        *,
+        allowed_doc_ids: Sequence[str],
+        device_model: str,
+        terminal: Optional[str] = None,
+        limit: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """Query verified wiring-graph snapshots strictly within RBAC `allowed_doc_ids`.
+
+        Gracefully returns [] if the v2.5 migration has not been applied yet.
+        """
+        if not allowed_doc_ids or not (device_model or "").strip():
+            return []
+        assert self.pool is not None
+        model_pat = f"%{device_model.strip()}%"
+        term_str = (terminal or "").strip()
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    if term_str:
+                        term_pat = f"%{term_str}%"
+                        await cur.execute(
+                            """
+                            SELECT s.snapshot_id AS parent_id,
+                                   s.doc_id,
+                                   s.device_model,
+                                   s.content,
+                                   s.content_hash,
+                                   s.page_start,
+                                   s.page_end,
+                                   s.terminal_count,
+                                   s.edge_count,
+                                   d.file_name,
+                                   d.brand,
+                                   d.doc_version,
+                                   d.allow_cloud_egress,
+                                   df.sensitivity
+                              FROM wiring_graph_snapshots s
+                              JOIN documents d ON d.doc_id = s.doc_id
+                              JOIN document_families df ON df.doc_family_id = d.doc_family_id
+                             WHERE s.doc_id = ANY(%s::TEXT[])
+                               AND s.device_model ILIKE %s
+                               AND (
+                                   s.content ILIKE %s
+                                   OR EXISTS (
+                                       SELECT 1 FROM wiring_terminals t
+                                        WHERE t.doc_id = s.doc_id
+                                          AND t.terminal_code ILIKE %s
+                                   )
+                               )
+                             ORDER BY s.updated_at DESC
+                             LIMIT %s
+                            """,
+                            (list(allowed_doc_ids), model_pat, term_pat, term_pat, limit),
+                        )
+                    else:
+                        await cur.execute(
+                            """
+                            SELECT s.snapshot_id AS parent_id,
+                                   s.doc_id,
+                                   s.device_model,
+                                   s.content,
+                                   s.content_hash,
+                                   s.page_start,
+                                   s.page_end,
+                                   s.terminal_count,
+                                   s.edge_count,
+                                   d.file_name,
+                                   d.brand,
+                                   d.doc_version,
+                                   d.allow_cloud_egress,
+                                   df.sensitivity
+                              FROM wiring_graph_snapshots s
+                              JOIN documents d ON d.doc_id = s.doc_id
+                              JOIN document_families df ON df.doc_family_id = d.doc_family_id
+                             WHERE s.doc_id = ANY(%s::TEXT[])
+                               AND s.device_model ILIKE %s
+                             ORDER BY s.updated_at DESC
+                             LIMIT %s
+                            """,
+                            (list(allowed_doc_ids), model_pat, limit),
+                        )
+                    return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:
+            logger.debug("query_wiring_graph_snapshots skipped/unavailable: %s", exc)
+            return []

@@ -228,6 +228,85 @@ class ControlledReactRunner:
             q_str = f"{model_arg} 故障码 {fc} 原因 排查 解决方法".strip()
             brands = list(selected_brands) if selected_brands else None
             models = [model_arg] if model_arg else (list(selected_models) if selected_models else None)
+        elif tool_name == "query_wiring_graph":
+            model_arg = str(tool_args.get("model") or "").strip()
+            term_arg = str(tool_args.get("terminal") or "").strip()
+            brands = list(selected_brands) if selected_brands else None
+            # Fast-path: deterministic PG wiring graph snapshot lookup (0ms rerank, SHA-256 verifiable)
+            pg_repo = getattr(self.retriever, "pg", None)
+            if pg_repo is not None and hasattr(pg_repo, "query_wiring_graph_snapshots"):
+                allowed_ids, allowed_fams, doc_meta_map = await pg_repo.get_allowed_doc_ids_and_families(
+                    user=user,
+                    narrow_doc_ids=narrow_doc_ids,
+                    narrow_brands=brands,
+                    cloud_egress_only=True,
+                )
+                snaps = await pg_repo.query_wiring_graph_snapshots(
+                    allowed_doc_ids=allowed_ids,
+                    device_model=model_arg,
+                    terminal=term_arg or None,
+                    limit=2,
+                )
+                if snaps:
+                    graph_parents: List[Dict[str, Any]] = []
+                    for s in snaps:
+                        did = str(s.get("doc_id") or "")
+                        meta = doc_meta_map.get(did) or {}
+                        if str(s.get("sensitivity") or "") != SensitivityLevel.L1_PUBLIC.value or not bool(
+                            s.get("allow_cloud_egress")
+                        ):
+                            empty_leak = RetrievalOutcome(
+                                parents=[],
+                                top5_parents_for_eval=[],
+                                retrieval_meta=[],
+                                rerank_meta=[],
+                                top1_score=0.0,
+                                passed_threshold=False,
+                                distinct_block_models=[],
+                                max_sensitivity=SensitivityLevel.L3_CONFIDENTIAL,
+                                referenced_doc_family_ids=[],
+                                latency_ms=0,
+                                doc_meta_map=doc_meta_map,
+                            )
+                            return [], empty_leak, True
+                        graph_parents.append(
+                            {
+                                "parent_id": str(s["parent_id"]),
+                                "doc_id": did,
+                                "file_name": str(s.get("file_name") or meta.get("file_name") or ""),
+                                "brand": str(s.get("brand") or meta.get("brand") or ""),
+                                "doc_version": str(s.get("doc_version") or meta.get("doc_version") or ""),
+                                "device_model": str(s.get("device_model") or model_arg),
+                                "page_start": int(s.get("page_start") or 1),
+                                "page_end": int(s.get("page_end") or s.get("page_start") or 1),
+                                "section_path": f"电气端子与接线拓扑图谱 ({s.get('terminal_count', 0)}端子/{s.get('edge_count', 0)}接线)",
+                                "content": str(s["content"]),
+                                "rerank_score": 1.0,
+                            }
+                        )
+                    graph_outcome = RetrievalOutcome(
+                        parents=graph_parents,
+                        top5_parents_for_eval=graph_parents,
+                        retrieval_meta=[],
+                        rerank_meta=[],
+                        top1_score=1.0,
+                        passed_threshold=True,
+                        distinct_block_models=[model_arg] if model_arg else [],
+                        max_sensitivity=SensitivityLevel.L1_PUBLIC,
+                        referenced_doc_family_ids=list(allowed_fams),
+                        latency_ms=1,
+                        doc_meta_map=doc_meta_map,
+                    )
+                    logger.info(
+                        "Track-C tool=query_wiring_graph model=%s terminal=%s -> graph_snapshots=%d",
+                        model_arg,
+                        term_arg,
+                        len(graph_parents),
+                    )
+                    return graph_parents, graph_outcome, False
+            # Fallback to normal terminal/wiring text retrieval if graph not yet extracted for this model
+            q_str = f"{model_arg} {term_arg} 端子说明 跳线 控制回路 主回路 接线".strip()
+            models = [model_arg] if model_arg else (list(selected_models) if selected_models else None)
         else:
             empty_outcome = RetrievalOutcome(
                 parents=[],
