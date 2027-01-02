@@ -5,6 +5,16 @@
 > **配套开源垂类向量模型（ModelScope）**：[`wenshijie/elec-e5-small-v1`](https://modelscope.cn/models/wenshijie/elec-e5-small-v1)  
 > 基于 17 本多品牌权威电气手册切书 + `BAAI/bge-reranker-v2-m3` Cross-Encoder Listwise KL 散度知识蒸馏微调（118M / 384 维，纯 CPU 10~30ms，0 显存占用），通过 **PG 备份重索引 + Qdrant Alias 蓝绿零停机切换**无缝上线。
 
+## 架构成熟度分层（核心 / 亮点 / 实验）
+
+本项目按工程验证深度与业务优先级划分为三层，核心层经过 120 题盲测与全链路实机压测，实验层为面向更大规模与复杂图纸的架构探索：
+
+| 层级 | 包含模块 | 定位与验证状态 |
+| :--- | :--- | :--- |
+| **核心层（Core · 生产基线）** | 自研垂类蒸馏 Embedding + `elec_v1` 混合检索、PG 唯一权限真源（4 级密级 / 三员分立）、代码级安全警示置顶、确定性 Verifier（单位换算 + 同手册冲突拦截）、沙箱 300 DPI 原图预览 | **核心护城河**：120 题跨品牌盲测验证 + 全量 CI 门禁回归 |
+| **亮点层（Highlight · 架构进阶）** | 三轨道智能路由（A/B/C）、独立安全网关 `cloud-llm-gateway`（最小权限 + 无明文审计）、按密级四级高可用容灾（4080S 35B / L1 DeepSeek / 本地备胎 / 纯检索） | **工程取舍亮点**：双机云边实机全链路验收通过 |
+| **实验层（Experimental · 探索中）** | 电气端子拓扑图谱（Graph-in-PG）、PG↔Qdrant 事务性 Outbox 双向对账、2 核 CPU 过载快速模式梯子、64-bit DCT-QIM 盲水印 | **前沿探索**：已落地 MVP 与单元测试，持续演进中 |
+
 ---
 
 ## 核心实测指标
@@ -80,7 +90,7 @@
   3. **主算力离线 · 高密文本 / 传图 VLM / 轨道 B**：绝不外发公网，自动经 Tailscale 加密内网切本地私有备用模型（`LLM_BACKUP_*` + `VLM_BACKUP_*`）；
   4. **全模型离线**：毫秒级优雅降级为 **Retrieval-Only 纯检索模式**（保留强制置顶 `DANGER` 警示与精准原文切片）。
 
-### 8. 事务性 Outbox、过载降级梯子与端子图谱（V2.7 · 含 CI 门禁）
+### 8. 实验层探索：事务性 Outbox、过载降级梯子与端子图谱（V2.7 · Experimental）
 * **GitHub Actions CI（`.github/workflows/ci.yml`）**：每次推送与 PR 自动运行 Python 语法检查、前端 `node --check` 及全量 `pytest` 回归测试（含安全红队、三轨道路由、容灾、Outbox 与过载保护）。
 * **电气端子与接线拓扑图谱（实验性 MVP：`v2_5_wiring_graph.sql` + `scripts/extract_wiring_graph.py`）**：
   * 基于现有 PostgreSQL 构建强 Schema 图谱（节点表 `wiring_terminals` + 边表 `wiring_edges` + 可核验快照表 `wiring_graph_snapshots`，零 Neo4j 运维负担），并将已授权 L1 快照并入 `v_parent_cloud_hashes` 视图，完整继承安全网关 SHA-256 防篡改核验；
