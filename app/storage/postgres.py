@@ -1144,6 +1144,25 @@ class PostgresRepository:
                     (self.settings.tombstone_purge_days, doc_id),
                 )
                 row = await cur.fetchone()
+                if row:
+                    # Transactional Outbox: record Qdrant delete in the SAME PG transaction
+                    try:
+                        await cur.execute("SAVEPOINT sp_outbox_soft_del")
+                        await cur.execute(
+                            """
+                            INSERT INTO index_outbox (job_id, doc_id, doc_version, op, content_hash, status)
+                            VALUES (%s, %s, %s, 'delete', %s, 'pending')
+                            """,
+                            (
+                                f"ob_{uuid.uuid4().hex[:16]}",
+                                doc_id,
+                                str(row.get("doc_version") or ""),
+                                str(row.get("content_hash") or ""),
+                            ),
+                        )
+                        await cur.execute("RELEASE SAVEPOINT sp_outbox_soft_del")
+                    except Exception:
+                        await cur.execute("ROLLBACK TO SAVEPOINT sp_outbox_soft_del")
             await conn.commit()
         if not row:
             raise ValueError("文档不存在。")
@@ -1196,6 +1215,25 @@ class PostgresRepository:
                     (sid, user_id, title, selected_models or []),
                 )
                 row = await cur.fetchone()
+                if row:
+                    # Transactional Outbox: record Qdrant delete in the SAME PG transaction
+                    try:
+                        await cur.execute("SAVEPOINT sp_outbox_soft_del")
+                        await cur.execute(
+                            """
+                            INSERT INTO index_outbox (job_id, doc_id, doc_version, op, content_hash, status)
+                            VALUES (%s, %s, %s, 'delete', %s, 'pending')
+                            """,
+                            (
+                                f"ob_{uuid.uuid4().hex[:16]}",
+                                doc_id,
+                                str(row.get("doc_version") or ""),
+                                str(row.get("content_hash") or ""),
+                            ),
+                        )
+                        await cur.execute("RELEASE SAVEPOINT sp_outbox_soft_del")
+                    except Exception:
+                        await cur.execute("ROLLBACK TO SAVEPOINT sp_outbox_soft_del")
             await conn.commit()
         return dict(row)
 
@@ -2023,3 +2061,142 @@ class PostgresRepository:
         except Exception as exc:
             logger.debug("query_wiring_graph_snapshots skipped/unavailable: %s", exc)
             return []
+
+    # -------------------------------------------------------------------------
+    # V2.6 Transactional Outbox (PG <-> Qdrant Idempotent Index Relay)
+    # -------------------------------------------------------------------------
+    async def enqueue_index_outbox(
+        self,
+        *,
+        doc_id: str,
+        op: str,
+        doc_version: str = "",
+        content_hash: str = "",
+    ) -> Optional[str]:
+        """Insert a pending outbox relay task if no active identical (doc_id, op) task exists."""
+        assert self.pool is not None
+        job_id = f"ob_{uuid.uuid4().hex[:16]}"
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        SELECT job_id FROM index_outbox
+                         WHERE doc_id = %s AND op = %s AND status IN ('pending', 'running')
+                         LIMIT 1
+                        """,
+                        (doc_id, op),
+                    )
+                    if await cur.fetchone():
+                        return None
+                    await cur.execute(
+                        """
+                        INSERT INTO index_outbox (job_id, doc_id, doc_version, op, content_hash, status)
+                        VALUES (%s, %s, %s, %s, %s, 'pending')
+                        """,
+                        (job_id, doc_id, doc_version, op, content_hash),
+                    )
+                await conn.commit()
+            return job_id
+        except Exception as exc:
+            logger.debug("enqueue_index_outbox skipped/unavailable: %s", exc)
+            return None
+
+    async def claim_next_index_outbox_job(
+        self,
+        *,
+        worker_id: str,
+        visibility_timeout_minutes: int = 5,
+    ) -> Optional[Dict[str, Any]]:
+        assert self.pool is not None
+        try:
+            async with self.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        WITH candidate AS (
+                            SELECT job_id
+                              FROM index_outbox
+                             WHERE (
+                                   status = 'pending' AND next_retry_at <= NOW()
+                               ) OR (
+                                   status = 'running'
+                                   AND locked_at < NOW() - (%s || ' minutes')::INTERVAL
+                               )
+                             ORDER BY created_at ASC
+                             LIMIT 1
+                             FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE index_outbox o
+                           SET status = 'running',
+                               locked_by = %s,
+                               locked_at = NOW(),
+                               updated_at = NOW()
+                          FROM candidate c
+                         WHERE o.job_id = c.job_id
+                     RETURNING o.*
+                        """,
+                        (visibility_timeout_minutes, worker_id),
+                    )
+                    row = await cur.fetchone()
+                await conn.commit()
+            return dict(row) if row else None
+        except Exception as exc:
+            logger.debug("claim_next_index_outbox_job skipped/unavailable: %s", exc)
+            return None
+
+    async def complete_index_outbox_job(self, job_id: str) -> None:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE index_outbox
+                       SET status = 'done', locked_by = NULL, locked_at = NULL,
+                           last_error = '', updated_at = NOW()
+                     WHERE job_id = %s
+                    """,
+                    (job_id,),
+                )
+            await conn.commit()
+
+    async def fail_index_outbox_job(self, job_id: str, error: str) -> None:
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE index_outbox
+                       SET retry_count = retry_count + 1,
+                           status = CASE WHEN retry_count + 1 >= max_retries THEN 'failed' ELSE 'pending' END,
+                           next_retry_at = NOW() + (LEAST(300, 10 * POWER(2, retry_count)) || ' seconds')::INTERVAL,
+                           locked_by = NULL,
+                           locked_at = NULL,
+                           last_error = %s,
+                           updated_at = NOW()
+                     WHERE job_id = %s
+                    """,
+                    (str(error)[:500], job_id),
+                )
+            await conn.commit()
+
+    async def get_child_chunks_for_doc(self, doc_id: str) -> List[Dict[str, Any]]:
+        """Fetch immutable PG child_chunks + parent metadata for idempotent Qdrant upsert/self-heal."""
+        assert self.pool is not None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT c.child_id, c.parent_id, c.doc_id, c.chunk_index, c.content,
+                           c.token_count, c.qdrant_point_id,
+                           p.page_start, p.page_end, p.section_path, p.applicable_models,
+                           d.brand, d.file_name, d.doc_version
+                      FROM child_chunks c
+                      JOIN parent_chunks p ON p.parent_id = c.parent_id
+                      JOIN documents d ON d.doc_id = c.doc_id
+                     WHERE c.doc_id = %s
+                     ORDER BY c.chunk_index ASC
+                    """,
+                    (doc_id,),
+                )
+                return [dict(r) for r in await cur.fetchall()]

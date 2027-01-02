@@ -199,6 +199,22 @@ class QdrantHybridStore:
             wait=True,
         )
 
+    async def count_by_doc_id(self, collection_or_alias: str, doc_id: str) -> int:
+        """Return exact Qdrant point count for a single doc_id (used by bidirectional reconciler)."""
+        assert self.client is not None
+        res = await self.client.count(
+            collection_name=collection_or_alias,
+            count_filter=qmodels.Filter(
+                must=[
+                    qmodels.FieldCondition(
+                        key="doc_id", match=qmodels.MatchValue(value=doc_id)
+                    )
+                ]
+            ),
+            exact=True,
+        )
+        return int(getattr(res, "count", 0) or 0)
+
     async def hybrid_search(
         self,
         collection_or_alias: str,

@@ -1038,3 +1038,146 @@ async def test_track_a_wiring_query_auto_injects_wiring_graph_snapshot() -> None
     cites = dict(events)["citations"]["citations"]
     assert any("电气端子与接线拓扑图谱" in str(c.get("section_path") or "") for c in cites)
     assert any("电气端子与接线拓扑图谱" in str(m.get("content") or "") for m in captured_messages)
+
+
+@pytest.mark.asyncio
+async def test_model_service_rerank_sheds_excess_load_with_429() -> None:
+    import sys, types
+
+    created_stub = False
+    try:
+        from fastapi import HTTPException
+    except ImportError:
+        created_stub = True
+
+        class _StubHTTPException(Exception):
+            def __init__(self, status_code: int, detail: str = "") -> None:
+                super().__init__(detail)
+                self.status_code = status_code
+                self.detail = detail
+
+        class _StubFastAPI:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def get(self, *args: Any, **kwargs: Any):
+                return lambda fn: fn
+
+            def post(self, *args: Any, **kwargs: Any):
+                return lambda fn: fn
+
+        fa = types.ModuleType("fastapi")
+        fa.FastAPI = _StubFastAPI  # type: ignore[attr-defined]
+        fa.HTTPException = _StubHTTPException  # type: ignore[attr-defined]
+        sys.modules["fastapi"] = fa
+        HTTPException = _StubHTTPException  # type: ignore[assignment,misc]
+
+    import model_service.main as ms
+
+    prev_reranker = ms._state.get("reranker")
+    prev_inflight = ms._state.get("rerank_inflight", 0)
+    prev_rejected = ms._state.get("rerank_rejected_total", 0)
+    try:
+        ms._state["reranker"] = object()
+        ms._state["rerank_inflight"] = ms.RERANK_MAX_INFLIGHT
+        with pytest.raises(HTTPException) as exc_info:
+            await ms.rerank(ms.RerankRequest(query="CP320 断电等待", documents=["等待 10 分钟"]))
+        assert exc_info.value.status_code == 429
+        assert "RERANK_OVERLOADED" in str(exc_info.value.detail)
+        assert ms._state["rerank_rejected_total"] == prev_rejected + 1
+    finally:
+        ms._state["reranker"] = prev_reranker
+        ms._state["rerank_inflight"] = prev_inflight
+        ms._state["rerank_rejected_total"] = prev_rejected
+        if created_stub:
+            sys.modules.pop("fastapi", None)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_emits_fast_mode_notice_when_rerank_overloaded() -> None:
+    class _FastModeRetriever(_FailoverRetriever):
+        async def retrieve(self, **kwargs: Any) -> RetrievalOutcome:
+            out = await super().retrieve(**kwargs)
+            out.fast_mode = True
+            out.fast_mode_reason = "RERANK_OVERLOAD_FAST_MODE"
+            return out
+
+    class _OkLLM:
+        async def stream_chat(self, messages: Sequence[Dict[str, str]], max_tokens: int):
+            yield "控制电源为 24V [1]。", {"prompt_tokens": 100, "completion_tokens": 20}
+
+    settings = Settings()
+    orch = RagOrchestrator(
+        settings=settings,
+        pg=_FakePG(),  # type: ignore[arg-type]
+        retriever=_FastModeRetriever(SensitivityLevel.L1_PUBLIC, allow_egress=True),  # type: ignore[arg-type]
+        llm=_OkLLM(),  # type: ignore[arg-type]
+        cipher=FieldCipher.from_settings(settings),
+    )
+    chunks = [c async for c in orch.stream_answer(user=_test_user(), query="MD310 控制电源多少伏")]
+    events = _parse_sse(chunks)
+    meta_ev = dict(events)["meta"]
+    assert meta_ev["fast_mode"] is True
+    assert meta_ev["fast_mode_reason"] == "RERANK_OVERLOAD_FAST_MODE"
+    assert any(n == "react_step" and d.get("tool") == "fast_mode" for n, d in events)
+
+
+@pytest.mark.asyncio
+async def test_outbox_worker_relay_delete_and_upsert_idempotent() -> None:
+    from app.ingestion.pipeline import IngestionPipeline
+
+    deleted_docs: List[str] = []
+    upserted_batches: List[List[Dict[str, Any]]] = []
+    completed_jobs: List[str] = []
+
+    class _OutboxPG:
+        async def get_child_chunks_for_doc(self, doc_id: str):
+            return [
+                {
+                    "child_id": "ch_1",
+                    "parent_id": "p_1",
+                    "doc_id": doc_id,
+                    "chunk_index": 0,
+                    "content": "CP320 断电等待 10 分钟",
+                    "token_count": 12,
+                    "qdrant_point_id": "00000000-0000-0000-0000-000000000001",
+                    "page_start": 7,
+                    "page_end": 7,
+                    "section_path": "安全注意事项",
+                    "applicable_models": ["CP320"],
+                    "brand": "汇川",
+                    "file_name": "cp320.pdf",
+                    "doc_version": "v1.0",
+                }
+            ]
+
+        async def complete_index_outbox_job(self, job_id: str):
+            completed_jobs.append(job_id)
+
+        async def fail_index_outbox_job(self, job_id: str, error: str):
+            raise AssertionError(f"Should not fail: {error}")
+
+    class _OutboxQdrant:
+        async def delete_by_doc_id(self, alias: str, doc_id: str):
+            deleted_docs.append(doc_id)
+
+        async def upsert_child_points(self, alias: str, items: List[Dict[str, Any]]):
+            upserted_batches.append(items)
+
+    class _OutboxModel:
+        async def embed(self, texts: Sequence[str], input_type: str = "passage"):
+            return [[0.1] * 8 for _ in texts]
+
+    pipe = IngestionPipeline(
+        settings=Settings(),
+        pg=_OutboxPG(),  # type: ignore[arg-type]
+        qdrant=_OutboxQdrant(),  # type: ignore[arg-type]
+        model_client=_OutboxModel(),  # type: ignore[arg-type]
+    )
+    await pipe.process_index_outbox_job({"job_id": "ob_del_1", "doc_id": "doc_old", "op": "delete"})
+    await pipe.process_index_outbox_job({"job_id": "ob_up_1", "doc_id": "doc_new", "op": "upsert"})
+
+    assert "doc_old" in deleted_docs
+    assert "doc_new" in deleted_docs
+    assert len(upserted_batches) == 1 and len(upserted_batches[0]) == 1
+    assert completed_jobs == ["ob_del_1", "ob_up_1"]

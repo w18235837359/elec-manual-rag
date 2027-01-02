@@ -51,6 +51,8 @@ class RetrievalOutcome:
     referenced_doc_family_ids: List[str]
     latency_ms: int
     doc_meta_map: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    fast_mode: bool = False
+    fast_mode_reason: str = ""
 
 
 def select_parents_round_robin(
@@ -279,9 +281,11 @@ class HybridRetriever:
             for h in hits
         ]
 
-        # Step 3:精排
+        # Step 3:精排（支持 2 核过载 HTTP 429 快速降级至 RRF 快速模式，避免无界排队雪崩）
         do_rerank = self.settings.enable_rerank if enable_rerank is None else enable_rerank
         rerank_succeeded = False
+        fast_mode = False
+        fast_mode_reason = ""
         reranked_hits: List[Dict[str, Any]] = []
         top1_score = 0.0
         passed = False
@@ -298,7 +302,15 @@ class HybridRetriever:
                 passed = top1_score >= self.settings.min_rerank_score
                 rerank_succeeded = True
             except Exception as exc:
-                logger.warning("Reranker unavailable/loading (%s); gracefully falling back to RRF + dense cosine gate", exc)
+                fast_mode = True
+                err_txt = str(exc)
+                is_overload = "429" in err_txt or "RERANK_OVERLOADED" in err_txt
+                fast_mode_reason = "RERANK_OVERLOAD_FAST_MODE" if is_overload else "RERANK_UNAVAILABLE_FAST_MODE"
+                logger.warning(
+                    "Reranker shed/unavailable (%s); switching immediately to RRF fast mode (%s)",
+                    exc,
+                    fast_mode_reason,
+                )
 
         if not rerank_succeeded:
             # Preserve Qdrant's Hybrid Dense+Sparse RRF ranking order!
@@ -437,4 +449,6 @@ class HybridRetriever:
             referenced_doc_family_ids=ref_families, # 参考的文档族ID列表
             latency_ms=int(elapsed_sec * 1000), #   延迟毫秒数
             doc_meta_map=doc_meta_map, #  文档元数据映射
+            fast_mode=fast_mode,
+            fast_mode_reason=fast_mode_reason,
         )

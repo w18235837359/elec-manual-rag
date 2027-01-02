@@ -28,6 +28,11 @@ RERANKER_DEVICE = os.getenv("RERANKER_DEVICE", "cpu")
 RERANKER_MAX_LENGTH = int(os.getenv("RERANKER_MAX_LENGTH", "512"))
 RERANKER_DEFAULT_MAX_DOC_CHARS = int(os.getenv("RERANKER_DEFAULT_MAX_DOC_CHARS", "1800"))
 RERANKER_BATCH_SIZE = int(os.getenv("RERANKER_BATCH_SIZE", "32"))
+# Overload shedding for 2-vCPU hosts (Little's Law / Netflix concurrency limits):
+# Run at most RERANK_MAX_CONCURRENCY Cross-Encoder inference at once to prevent CPU thrashing,
+# and cap total in-flight (running + queued) at RERANK_MAX_INFLIGHT; shed excess immediately with HTTP 429.
+RERANK_MAX_CONCURRENCY = max(1, int(os.getenv("RERANK_MAX_CONCURRENCY", "1")))
+RERANK_MAX_INFLIGHT = max(RERANK_MAX_CONCURRENCY, int(os.getenv("RERANK_MAX_INFLIGHT", "2")))
 ENABLE_RERANK = os.getenv("ENABLE_RERANK", "true").lower() in ("1", "true", "yes")
 HF_OFFLINE = os.getenv("HF_HUB_OFFLINE", "1") == "1"
 
@@ -37,6 +42,9 @@ _state: dict[str, Any] = {
     "reranker_status": "disabled",
     "reranker_error": None,
     "tokenizer": None,
+    "rerank_sem": None,
+    "rerank_inflight": 0,
+    "rerank_rejected_total": 0,
 }
 
 
@@ -200,6 +208,10 @@ async def health():
         "reranker_ready": _state.get("reranker") is not None,
         "reranker_model": RERANKER_MODEL_NAME if ENABLE_RERANK else None,
         "reranker_device": RERANKER_DEVICE if ENABLE_RERANK else None,
+        "rerank_inflight": int(_state.get("rerank_inflight") or 0),
+        "rerank_max_concurrency": RERANK_MAX_CONCURRENCY,
+        "rerank_max_inflight": RERANK_MAX_INFLIGHT,
+        "rerank_rejected_total": int(_state.get("rerank_rejected_total") or 0),
     }
 
 
@@ -230,22 +242,43 @@ async def rerank(req: RerankRequest):
     reranker = _state.get("reranker")
     if reranker is None:
         raise HTTPException(status_code=503, detail="Reranker model unavailable")
-    import torch
 
-    pairs = [(req.query, doc[: req.max_doc_chars]) for doc in req.documents] # 问题 文档
-    bs = max(1, min(len(pairs), RERANKER_BATCH_SIZE))
+    # Fast load-shedding: never build an unbounded queue on 2-vCPU hosts
+    inflight = int(_state.get("rerank_inflight") or 0)
+    if inflight >= RERANK_MAX_INFLIGHT:
+        _state["rerank_rejected_total"] = int(_state.get("rerank_rejected_total") or 0) + 1
+        raise HTTPException(
+            status_code=429,
+            detail=f"RERANK_OVERLOADED: inflight={inflight} >= max={RERANK_MAX_INFLIGHT}; fallback to RRF fast mode",
+        )
 
-    def _run_rerank():
-        # Use Identity activation_fn so sentence-transformers v3+ returns raw logits (avoid double-sigmoid!)
-        with torch.inference_mode():
-            return reranker.predict(
-                pairs,
-                batch_size=bs,
-                show_progress_bar=False,
-                activation_fn=torch.nn.Identity(),
-            )
+    sem = _state.get("rerank_sem")
+    if sem is None:
+        sem = asyncio.Semaphore(RERANK_MAX_CONCURRENCY)
+        _state["rerank_sem"] = sem
 
-    logits = await asyncio.to_thread(_run_rerank)
+    _state["rerank_inflight"] = inflight + 1
+    try:
+        import torch
+
+        pairs = [(req.query, doc[: req.max_doc_chars]) for doc in req.documents] # 问题 文档
+        bs = max(1, min(len(pairs), RERANKER_BATCH_SIZE))
+
+        def _run_rerank():
+            # Use Identity activation_fn so sentence-transformers v3+ returns raw logits (avoid double-sigmoid!)
+            with torch.inference_mode():
+                return reranker.predict(
+                    pairs,
+                    batch_size=bs,
+                    show_progress_bar=False,
+                    activation_fn=torch.nn.Identity(),
+                )
+
+        async with sem:
+            logits = await asyncio.to_thread(_run_rerank)
+    finally:
+        _state["rerank_inflight"] = max(0, int(_state.get("rerank_inflight") or 1) - 1)
+
     items = [
         RerankScoreItem(index=i, raw_logit=float(val), score=sigmoid(float(val)))
         for i, val in enumerate(logits)

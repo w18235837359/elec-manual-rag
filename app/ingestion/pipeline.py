@@ -400,27 +400,88 @@ class IngestionPipeline:
             await self._embed_and_upsert_qdrant(target_collection, doc_id, doc["brand"], children) #调用函数
         await self.pg.update_job_progress(job_id, stage="reindexed", progress_pct=100, status="completed") #不管是否非空 都继续更新
 
+    async def process_index_outbox_job(self, job: Dict[str, Any]) -> None:
+        """Idempotently relay one Transactional Outbox task (delete / upsert) to Qdrant."""
+        job_id = str(job["job_id"])
+        doc_id = str(job["doc_id"])
+        op = str(job["op"])
+        try:
+            if op == "delete":
+                await self.qdrant.delete_by_doc_id(self.settings.qdrant_prod_alias, doc_id)
+                logger.info("Outbox delete completed: job=%s doc_id=%s", job_id, doc_id)
+            elif op == "upsert":
+                rows = await self.pg.get_child_chunks_for_doc(doc_id)
+                if not rows:
+                    await self.qdrant.delete_by_doc_id(self.settings.qdrant_prod_alias, doc_id)
+                else:
+                    texts = [str(r["content"]) for r in rows]
+                    dense_vecs: List[List[float]] = []
+                    for i in range(0, len(texts), 64):
+                        dense_vecs.extend(await self.model_client.embed(texts[i : i + 64], input_type="passage"))
+                    items: List[Dict[str, Any]] = []
+                    for r, vec in zip(rows, dense_vecs):
+                        items.append(
+                            {
+                                "point_id": str(r["qdrant_point_id"]),
+                                "dense_vector": vec,
+                                "sparse_vector": self.tokenizer.encode_sparse(str(r["content"])),
+                                "payload": {
+                                    "doc_id": str(r["doc_id"]),
+                                    "parent_id": str(r["parent_id"]),
+                                    "child_id": str(r["child_id"]),
+                                    "page_start": int(r.get("page_start") or 1),
+                                    "page_end": int(r.get("page_end") or r.get("page_start") or 1),
+                                    "section_path": str(r.get("section_path") or ""),
+                                    "brand": str(r.get("brand") or ""),
+                                    "applicable_models": list(r.get("applicable_models") or []),
+                                    "snippet": str(r["content"])[:800],
+                                    "chunk_index": int(r.get("chunk_index") or 0),
+                                    "doc_version": str(r.get("doc_version") or ""),
+                                },
+                            }
+                        )
+                    await self.qdrant.delete_by_doc_id(self.settings.qdrant_prod_alias, doc_id)
+                    await self.qdrant.upsert_child_points(self.settings.qdrant_prod_alias, items)
+                    logger.info("Outbox upsert self-healed %d points: job=%s doc_id=%s", len(items), job_id, doc_id)
+            await self.pg.complete_index_outbox_job(job_id)
+        except Exception as exc:
+            logger.warning("Outbox job %s (%s doc=%s) failed; scheduling backoff retry: %s", job_id, op, doc_id, exc)
+            await self.pg.fail_index_outbox_job(job_id, str(exc))
+
     async def reconcile_and_purge(self) -> Dict[str, int]:
-        """清软删除的 Qdrant 点 + 清除过期墓碑"""
+        """双向一致性对账：清理软删除/失败孤儿点 + 比对生效文档 chunk 数自动补缺失 + 清理过期墓碑。"""
         cleaned_qdrant = 0
-        purged_docs = 0 #清除几个 删了几个文档
+        repaired_missing = 0
+        purged_docs = 0
         assert self.pg.pool is not None
         async with self.pg.pool.connection() as conn:
             async with conn.cursor() as cur:
-                # 1.确保Qdrant中所有已软删除 没有残留任何点
-                await cur.execute("SELECT doc_id FROM documents WHERE status = 'soft_deleted'") #是否删除的有残留
-                soft_deleted = [r["doc_id"] for r in await cur.fetchall()] #用列表推导成doc_id列表
-                for did in soft_deleted:
+                # 1. 确保 Qdrant 中所有已软删除或入库失败的文档没有残留任何孤儿点
+                await cur.execute("SELECT doc_id FROM documents WHERE status IN ('soft_deleted', 'failed')")
+                orphan_docs = [r["doc_id"] for r in await cur.fetchall()]
+                for did in orphan_docs:
                     await self.qdrant.delete_by_doc_id(self.settings.qdrant_prod_alias, did)
-                    cleaned_qdrant += 1 #按doc_id彻底删除 不能有残留被检索到
+                    cleaned_qdrant += 1
 
-                # 2. 物理清除超过 180 天保留期的墓碑
+                # 2. 双向核对：比对所有生效手册的 PG child_chunks 数量与 Qdrant 实际点数，缺失则入 Outbox 自愈
+                await cur.execute(
+                    """
+                    SELECT d.doc_id, d.doc_version, d.content_hash, COUNT(c.child_id) AS expected_cnt
+                      FROM documents d
+                      LEFT JOIN child_chunks c ON c.doc_id = d.doc_id
+                     WHERE d.is_active = TRUE AND d.status = 'ready'
+                     GROUP BY d.doc_id, d.doc_version, d.content_hash
+                    """
+                )
+                active_docs = list(await cur.fetchall())
+
+                # 3. 物理清除超过 180 天保留期的墓碑
                 await cur.execute(
                     """
                     SELECT doc_id, file_path FROM documents
                     WHERE status = 'soft_deleted' AND purge_after <= NOW()
                     """
-                ) # 查软删除且已到期的 取得id和路径
+                )
                 due_purge = await cur.fetchall()
                 for row in due_purge:
                     fpath = Path(row["file_path"])
@@ -428,13 +489,43 @@ class IngestionPipeline:
                         try:
                             os.remove(fpath)
                         except OSError:
-                            logger.warning("Failed to remove expired PDF file: %s", fpath) #文件存在就删除 删除失败不中断 只记警告
-                    await cur.execute("DELETE FROM parent_chunks WHERE doc_id = %s", (row["doc_id"],)) # 删除文档切块记录
+                            logger.warning("Failed to remove expired PDF file: %s", fpath)
+                    await cur.execute("DELETE FROM parent_chunks WHERE doc_id = %s", (row["doc_id"],))
                     await cur.execute(
                         "UPDATE documents SET status = 'purged', updated_at = NOW() WHERE doc_id = %s",
                         (row["doc_id"],),
-                    ) # 更新已删除状态
-                    purged_docs += 1 #计数器+1
+                    )
+                    purged_docs += 1
             await conn.commit()
 
-        return {"cleaned_qdrant": cleaned_qdrant, "purged_docs": purged_docs} #返回俩个计数
+        for row in active_docs:
+            did = str(row["doc_id"])
+            expected = int(row["expected_cnt"] or 0)
+            if expected <= 0:
+                continue
+            try:
+                actual = await self.qdrant.count_by_doc_id(self.settings.qdrant_prod_alias, did)
+            except Exception as exc:
+                logger.warning("Reconciler Qdrant count failed for doc=%s: %s", did, exc)
+                continue
+            if actual != expected:
+                logger.warning(
+                    "Reconciler detected drift for doc=%s (PG=%d vs Qdrant=%d); enqueuing outbox upsert",
+                    did,
+                    expected,
+                    actual,
+                )
+                jid = await self.pg.enqueue_index_outbox(
+                    doc_id=did,
+                    op="upsert",
+                    doc_version=str(row.get("doc_version") or ""),
+                    content_hash=str(row.get("content_hash") or ""),
+                )
+                if jid:
+                    repaired_missing += 1
+
+        return {
+            "cleaned_qdrant": cleaned_qdrant,
+            "repaired_missing": repaired_missing,
+            "purged_docs": purged_docs,
+        }

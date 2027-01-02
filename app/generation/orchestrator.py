@@ -695,8 +695,22 @@ class RagOrchestrator:
                 "query_path": query_path,
                 "top1_rerank_score": round(outcome.top1_score, 4),
                 "image_analysis": image_analysis,
+                "fast_mode": bool(getattr(outcome, "fast_mode", False)),
+                "fast_mode_reason": str(getattr(outcome, "fast_mode_reason", "") or ""),
             },
         ) # 当用户输入后 点击发送 立刻前端返回用户发的消息等
+        if getattr(outcome, "fast_mode", False):
+            yield format_sse(
+                "react_step",
+                {
+                    "step": 0,
+                    "max_steps": 0,
+                    "tool": "fast_mode",
+                    "status": "fallback",
+                    "message": "当前并发较高，已自动切换【快速模式（跳过精排 · RRF 直出）】以保障响应速度...",
+                    "reason": str(getattr(outcome, "fast_mode_reason", "") or "RERANK_OVERLOAD_FAST_MODE"),
+                },
+            )
 
         # 尽早保存用户消息（敏感度继承自下方检索到的最高敏感度，适用于助手）#检索完才知道涉及哪本 密级是多少 怕后面拒答等错误
         await self.pg.save_message(

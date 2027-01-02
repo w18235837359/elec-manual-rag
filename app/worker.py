@@ -52,6 +52,12 @@ async def run_worker() -> None:
     last_reconcile = 0.0
     try:
         while not stop_event.is_set(): #只要不是关闭
+            # 优先消费事务性 Outbox（快速清理软删向量或自愈缺失点，保证 PG <-> Qdrant 最终一致）
+            outbox_job = await pg.claim_next_index_outbox_job(worker_id=worker_id, visibility_timeout_minutes=5)
+            if outbox_job is not None:
+                await pipeline.process_index_outbox_job(outbox_job)
+                continue
+
             job = await pg.claim_next_ingestion_job(worker_id=worker_id, visibility_timeout_minutes=10) # 调PG库的队列抢任务 10分钟卡死回收
             if job is not None: #工作进程存在
                 await pipeline.process_job(job)
